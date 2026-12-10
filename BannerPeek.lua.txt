@@ -1,0 +1,864 @@
+--[[
+  Banner Peek v1
+  Roblox Luau · executor: Delta (phone OK) · standalone, does NOT need Summon Logger running
+
+  Target: the STANDARD banner's featured mythic that rotates every 20 minutes.
+
+  What it does
+    - reads NOW / NEXT UP / "NEW PICK IN" from the Summon window (keep it open on the Standard tab)
+    - NEXT UP is exactly ONE pick ahead (the game prints it). Picks after that show ??? until a
+      DEEP SCAN finds a schedule / queue / seed on the client
+    - DEEP SCAN: searches attributes, values, ModuleScripts and server pushes for anything that looks
+      like a future pick list, then writes BannerPeek_report.txt (COPY / SEND buttons give it to you)
+    - alert (notification + Discord) when one of your wanted units becomes NEXT UP
+    - keeps BannerPeek_history.txt: every pick it saw, with the NEXT UP that was announced for it
+
+  Run:
+    optional, before loadstring:
+      getgenv().BANNERPEEK_WANTED = {"Tempest Slime", "Guardian Overseer"}  -- default: the list saved by Summon Logger
+      getgenv().BANNERPEEK_WEBHOOK = "https://discord.com/api/webhooks/..." -- default: getgenv().SUMMON_WEBHOOK
+      getgenv().BANNERPEEK_ROTATE = 1200                                    -- seconds per pick
+      getgenv().BANNERPEEK_SCAN_ALL = true                                  -- deep scan requires EVERY ModuleScript
+    then run this file.  Open Summon > Standard once so it can find the labels.
+
+  Panel: drag the title bar, "-" collapses, "x" closes.
+  Functions: getgenv().BannerPeekScan()   getgenv().BannerPeekStop()
+]]
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local ReplicatedFirst = game:GetService("ReplicatedFirst")
+local Workspace = game:GetService("Workspace")
+local HttpService = game:GetService("HttpService")
+local StarterGui = game:GetService("StarterGui")
+local UserInputService = game:GetService("UserInputService")
+
+local env = (getgenv and getgenv()) or _G
+if env.BannerPeekStop then pcall(env.BannerPeekStop) end
+
+local ROTATE = tonumber(env.BANNERPEEK_ROTATE) or 1200
+local WEBHOOK = env.BANNERPEEK_WEBHOOK or env.SUMMON_WEBHOOK
+if type(WEBHOOK) ~= "string" or not string.find(WEBHOOK, "api/webhooks/", 1, true) then WEBHOOK = nil end
+local HIST_FILE, REPORT_FILE = "BannerPeek_history.txt", "BannerPeek_report.txt"
+local SETTINGS_FILE = "SummonLogger_settings.json"
+local req = (syn and syn.request) or (http and http.request) or http_request or request
+
+local alive = true
+local conns = {}
+local sg, infoLabel, statusLabel, setStatus -- gui pieces
+
+local function notify(text)
+	pcall(function()
+		StarterGui:SetCore("SendNotification", {Title = "Banner Peek", Text = text, Duration = 8})
+	end)
+end
+
+-- ===== small helpers =====
+local function norm(s)
+	return (string.lower(tostring(s or "")):gsub("[^%w]", ""))
+end
+
+local function esc(s)
+	return (tostring(s):gsub("&", "&amp;"):gsub("<", "&lt;"):gsub(">", "&gt;"))
+end
+
+local function mmss(s)
+	s = math.max(0, math.floor(s + 0.5))
+	return string.format("%02d:%02d", math.floor(s / 60), s % 60)
+end
+
+-- cut a string without leaving half of a UTF-8 character at the end
+local function cut(s, n)
+	if #s <= n then return s end
+	s = string.sub(s, 1, n)
+	local i = #s
+	while i > 0 do
+		local b = string.byte(s, i)
+		if b < 0x80 then break end
+		if b >= 0xC0 then
+			local need = (b >= 0xF0 and 4) or (b >= 0xE0 and 3) or 2
+			if #s - i + 1 < need then s = string.sub(s, 1, i - 1) end
+			break
+		end
+		i = i - 1
+	end
+	return s .. "..."
+end
+
+local function ser(v, depth)
+	depth = depth or 0
+	local tv = type(v)
+	if tv == "string" then
+		return '"' .. cut(v, 80) .. '"'
+	elseif tv == "table" then
+		if depth >= 2 then return "{...}" end
+		local parts, n = {}, 0
+		for k, x in pairs(v) do
+			n = n + 1
+			if n > 24 then
+				parts[#parts + 1] = "..."
+				break
+			end
+			if type(k) == "number" then
+				parts[#parts + 1] = ser(x, depth + 1)
+			else
+				parts[#parts + 1] = tostring(k) .. "=" .. ser(x, depth + 1)
+			end
+		end
+		return "{" .. table.concat(parts, ", ") .. "}"
+	end
+	return tostring(v)
+end
+
+local function hasAny(s, list)
+	local l = string.lower(tostring(s))
+	for _, k in ipairs(list) do
+		if string.find(l, k, 1, true) then return true end
+	end
+	return false
+end
+
+-- ===== wanted units =====
+local wanted = {}
+local function loadWanted()
+	if type(env.BANNERPEEK_WANTED) == "table" then
+		for _, w in ipairs(env.BANNERPEEK_WANTED) do
+			if type(w) == "string" then wanted[#wanted + 1] = w end
+		end
+		return
+	end
+	if not (isfile and readfile) then return end
+	pcall(function()
+		if not isfile(SETTINGS_FILE) then return end
+		local d = HttpService:JSONDecode(readfile(SETTINGS_FILE))
+		if type(d) == "table" and type(d.auto) == "table" and type(d.auto.wanted) == "table" then
+			for _, w in ipairs(d.auto.wanted) do
+				if type(w) == "string" then wanted[#wanted + 1] = w end
+			end
+		end
+	end)
+end
+
+local function isWanted(text)
+	local n = norm(text)
+	if n == "" then return false end
+	for _, w in ipairs(wanted) do
+		local nw = norm(w)
+		if #nw >= 3 and string.find(n, nw, 1, true) then return true end
+	end
+	return false
+end
+
+-- ===== Discord =====
+local function postDiscord(text)
+	if not (WEBHOOK and req) then return end
+	task.spawn(function()
+		pcall(req, {
+			Url = WEBHOOK, Method = "POST", Headers = {["Content-Type"] = "application/json"},
+			Body = HttpService:JSONEncode({content = text}),
+		})
+	end)
+end
+
+-- ===== state + history =====
+local S = {hit = 0, miss = 0}  -- now, nowAw, nxt, secs, secsAt, seen
+local hist = {}                -- {t = unix, name = "...", nxt = "..."}
+local anchors = {}
+local lastScan = -100
+local alerted = {}
+
+local function loadHist()
+	if not (isfile and readfile and isfile(HIST_FILE)) then return end
+	pcall(function()
+		for line in string.gmatch(readfile(HIST_FILE), "[^\n]+") do
+			local t, a, b = string.match(line, "^(%d+)|([^|]*)|([^|]*)$")
+			if t then hist[#hist + 1] = {t = tonumber(t), name = a, nxt = (b ~= "" and b or nil)} end
+		end
+	end)
+	while #hist > 300 do table.remove(hist, 1) end
+end
+
+local function saveHist()
+	if not writefile then return end
+	local rows = {}
+	for _, h in ipairs(hist) do rows[#rows + 1] = h.t .. "|" .. h.name .. "|" .. (h.nxt or "") end
+	pcall(writefile, HIST_FILE, table.concat(rows, "\n"))
+end
+
+local function record(name, nxt)
+	local last = hist[#hist]
+	if last and last.name == name then
+		if nxt and last.nxt ~= nxt then
+			last.nxt = nxt
+			saveHist()
+		end
+		return
+	end
+	-- a new pick started: did the previous NEXT UP announce it?
+	if last and last.nxt then
+		if norm(last.nxt) == norm(name) then S.hit = S.hit + 1 else S.miss = S.miss + 1 end
+	end
+	hist[#hist + 1] = {t = os.time(), name = name, nxt = nxt}
+	while #hist > 300 do table.remove(hist, 1) end
+	saveHist()
+end
+
+local function remaining()
+	if not S.secs then return nil end
+	local r = S.secs - (os.clock() - S.secsAt)
+	while r <= 0 do r = r + ROTATE end
+	return r
+end
+
+-- true when a rotation has surely happened since we last saw the window
+local function stale()
+	if not S.seen then return true end
+	if os.clock() - S.seen < 4 then return false end
+	if S.secs and (os.clock() - S.secsAt) > S.secs then return true end
+	return os.clock() - S.seen > ROTATE
+end
+
+-- ===== reading the Summon window =====
+local function textObj(o)
+	return o:IsA("TextLabel") or o:IsA("TextButton")
+end
+
+local function labelText(o)
+	local t
+	pcall(function() t = o.ContentText end)
+	if type(t) ~= "string" or t == "" then t = o.Text end
+	t = string.gsub(tostring(t or ""), "<[^>]->", "")
+	return (string.match(t, "^%s*(.-)%s*$"))
+end
+
+local function playerGui()
+	local lp = Players.LocalPlayer
+	return lp and lp:FindFirstChildOfClass("PlayerGui")
+end
+
+local function shown(o, pg)
+	local cur, guard = o, 0
+	while cur and cur ~= pg and guard < 60 do
+		if cur:IsA("GuiObject") and not cur.Visible then return false end
+		if cur:IsA("ScreenGui") and not cur.Enabled then return false end
+		cur = cur.Parent
+		guard = guard + 1
+	end
+	return cur == pg
+end
+
+local function isTimer(t)
+	return string.match(t, "^%d+:%d%d$")
+end
+
+local function parseTimer(t)
+	local m, s = string.match(t, "^(%d+):(%d%d)$")
+	if m then return tonumber(m) * 60 + tonumber(s) end
+end
+
+local BAD = {"newpick", "nextup", "featured", "mythic", "guaranteed", "pity", "awakens", "odds", "freein"}
+local BAD_EXACT = {summon = true, summonfighters = true, standard = true, allfighters = true, hideodds = true,
+	limited = true, players = true, stats = true, heroes = true, play = true}
+local function badName(n)
+	return BAD_EXACT[n] or hasAny(n, BAD)
+end
+
+-- finds the three labels once (cached); rescanned only when they are missing / destroyed
+local function scanAnchors(pg)
+	local found = {}
+	local i = 0
+	for _, o in ipairs(pg:GetDescendants()) do
+		i = i + 1
+		if i % 400 == 0 then task.wait() end
+		if not alive then return end
+		if textObj(o) and #o.Text > 0 and #o.Text <= 40 and not (sg and o:IsDescendantOf(sg)) then
+			local n = norm(labelText(o))
+			local key
+			if #n <= 8 and string.find(n, "nextup", 1, true) then key = "nextup"
+			elseif #n <= 14 and string.find(n, "newpickin", 1, true) then key = "newpick"
+			elseif #n <= 24 and string.find(n, "featuredmythic", 1, true) then key = "feat" end
+			if key then
+				local vis = shown(o, pg)
+				local f = found[key]
+				if not f or (vis and not f.vis) then found[key] = {o = o, vis = vis} end
+			end
+		end
+	end
+	for k, f in pairs(found) do anchors[k] = f.o end
+end
+
+-- visible name-like labels under `container`, biggest text first
+local function candidates(container, skip, pg, ex, ban)
+	local c = {}
+	for _, o in ipairs(container:GetDescendants()) do
+		if not skip[o] and textObj(o) and #o.Text > 0 and shown(o, pg) and not (ex and o:IsDescendantOf(ex)) then
+			local t = labelText(o)
+			local n = norm(t)
+			if #n >= 3 and #t <= 40 and string.match(t, "^%a") and not string.find(t, ":", 1, true)
+				and not isTimer(t) and not badName(n) and not (ban and ban[n]) then
+				local size = o.TextScaled and o.TextBounds.Y or o.TextSize
+				c[#c + 1] = {text = t, size = size, y = o.AbsolutePosition.Y}
+			end
+		end
+	end
+	table.sort(c, function(x, y)
+		if x.size ~= y.size then return x.size > y.size end
+		return x.y < y.y
+	end)
+	return c
+end
+
+-- the card: "FEATURED MYTHIC" + unit name + "AWAKENS INTO: ..."
+local function readNow(pg)
+	local a = anchors.feat
+	if not (a and a.Parent and shown(a, pg)) then return nil end
+	local card, awl
+	local node = a.Parent
+	for _ = 1, 6 do
+		if not node or node == pg then break end
+		for _, o in ipairs(node:GetDescendants()) do
+			if textObj(o) and shown(o, pg) and string.find(norm(labelText(o)), "awakensinto", 1, true) then
+				awl = o
+				break
+			end
+		end
+		if awl then
+			card = node
+			break
+		end
+		node = node.Parent
+	end
+	if not card then return nil end
+	local nu = anchors.nextup
+	local ex = nu and nu.Parent
+	if ex and (ex == card or a:IsDescendantOf(ex)) then ex = nil end
+	local c = candidates(card, {[a] = true, [awl] = true}, pg, ex, nil)
+	if not c[1] then return nil end
+	local aw = string.match(labelText(awl), ":%s*(.-)%s*$")
+	return {name = c[1].text, aw = (aw and aw ~= "") and aw or nil}
+end
+
+-- the NEXT UP box
+local function readNext(pg, ban)
+	local a = anchors.nextup
+	if not (a and a.Parent and shown(a, pg)) then return nil end
+	local node = a.Parent
+	for _ = 1, 2 do
+		if not node or node == pg then break end
+		local c = candidates(node, {[a] = true}, pg, nil, ban)
+		if c[1] then return c[1].text end
+		node = node.Parent
+	end
+	return nil
+end
+
+-- "NEW PICK IN" + "4:10"
+local function readTimer(pg)
+	local a = anchors.newpick
+	if not (a and a.Parent and shown(a, pg)) then return nil end
+	local node = a.Parent
+	for _ = 1, 2 do
+		if not node or node == pg then break end
+		for _, o in ipairs(node:GetDescendants()) do
+			if o ~= a and textObj(o) and shown(o, pg) then
+				local t = labelText(o)
+				if isTimer(t) then return parseTimer(t) end
+			end
+		end
+		node = node.Parent
+	end
+	return nil
+end
+
+local function checkWanted()
+	if S.nxt and isWanted(S.nxt) then
+		local key = norm(S.nxt) .. ":" .. #hist
+		if not alerted[key] then
+			alerted[key] = true
+			local r = remaining()
+			local msg = "NEXT UP: " .. S.nxt .. (r and (" - in " .. mmss(r)) or "")
+			notify(msg)
+			postDiscord("🎯 **Banner Peek** " .. msg)
+		end
+	end
+end
+
+local function tick()
+	local pg = playerGui()
+	if not pg then return end
+	local missing = not (anchors.feat and anchors.feat.Parent) or not (anchors.nextup and anchors.nextup.Parent)
+		or not (anchors.newpick and anchors.newpick.Parent)
+	if missing and os.clock() - lastScan > 4 then
+		lastScan = os.clock()
+		scanAnchors(pg)
+	end
+	local now = readNow(pg)
+	local ban
+	if now then
+		ban = {[norm(now.name)] = true}
+		S.now, S.nowAw, S.seen = now.name, now.aw, os.clock()
+	end
+	local nxt = readNext(pg, ban)
+	if nxt then S.nxt = nxt end
+	local secs = readTimer(pg)
+	if secs and secs <= ROTATE + 5 then S.secs, S.secsAt = secs, os.clock() end
+	-- the game never repeats a pick twice in a row: NEXT UP equal to NOW is the old value
+	if S.nxt and S.now and norm(S.nxt) == norm(S.now) then S.nxt = nil end
+	if now then record(now.name, S.nxt) end
+	checkWanted()
+end
+
+-- ===== passive listener for server pushes about banners =====
+local captured = {}
+local RKW = {"feature", "pick", "banner", "rotat", "schedule", "next", "limited", "summon", "gacha", "standard", "mythic"}
+
+local function hookRemote(o)
+	local ok, c = pcall(function()
+		return o.OnClientEvent:Connect(function(...)
+			local args = table.pack(...)
+			local parts = {}
+			for i = 1, math.min(args.n, 6) do parts[i] = ser(args[i], 0) end
+			captured[#captured + 1] = os.date("%H:%M:%S") .. " " .. o.Name .. "(" .. table.concat(parts, ", ") .. ")"
+			while #captured > 80 do table.remove(captured, 1) end
+		end)
+	end)
+	if ok and c then conns[#conns + 1] = c end
+end
+
+local function hookRemotes()
+	local i = 0
+	for _, o in ipairs(ReplicatedStorage:GetDescendants()) do
+		i = i + 1
+		if i % 800 == 0 then task.wait() end
+		if not alive then return end
+		if (o:IsA("RemoteEvent") or o:IsA("UnreliableRemoteEvent")) and hasAny(o.Name, RKW)
+			and not string.find(string.lower(o.Name), "battle", 1, true) then
+			hookRemote(o)
+		end
+	end
+end
+
+-- ===== DEEP SCAN =====
+local KW = {"next", "upcoming", "queue", "schedule", "rotat", "featur", "spotlight", "pick", "seed", "cycle", "timeline", "slot"}
+local KW_T = {"mythic", "pool", "order", "standard", "banner"}
+local MOD_HINTS = {"unit", "fighter", "hero", "char", "banner", "gacha", "summon", "data", "config", "rotat",
+	"featur", "schedule", "event", "limited", "pool", "shared", "info", "list", "catalog", "time"}
+
+local rep = {}
+local scanning = false
+
+local function add(line)
+	if #rep < 700 then rep[#rep + 1] = cut(tostring(line), 320) end
+end
+
+local function keyHit(s)
+	return type(s) == "string" and hasAny(s, KW)
+end
+
+local function epochOf(v)
+	if type(v) ~= "number" or v ~= math.floor(v) then return nil end
+	if v >= 1.4e9 and v <= 2.3e9 then return v end
+	if v >= 1.4e12 and v <= 2.3e12 then return v / 1000 end
+	return nil
+end
+
+local function fmtEpoch(ts)
+	return os.date("%Y-%m-%d %H:%M", math.floor(ts))
+end
+
+local function safeRequire(m)
+	local done, ok, res = false, false, nil
+	task.spawn(function()
+		ok, res = pcall(require, m)
+		done = true
+	end)
+	local t0 = os.clock()
+	while not done and os.clock() - t0 < 2 do task.wait(0.05) end
+	if done and ok then return res end
+	return nil
+end
+
+local function walkTable(t, path, depth, st, out)
+	if depth > 7 or st.budget <= 0 or st.visited[t] or #out >= 50 then return end
+	st.visited[t] = true
+	for k, v in pairs(t) do
+		st.budget = st.budget - 1
+		if st.budget <= 0 or #out >= 50 then return end
+		local ks = type(k) == "string" and k or ("[" .. tostring(k) .. "]")
+		local p = path .. "." .. ks
+		local tv = type(v)
+		local hit = keyHit(k)
+		if tv == "table" then
+			if hit or (type(k) == "string" and hasAny(k, KW_T) and next(v) ~= nil and depth <= 3) then
+				out[#out + 1] = p .. " = " .. ser(v, 0)
+			end
+			walkTable(v, p, depth + 1, st, out)
+		elseif tv == "function" then
+			if hit then out[#out + 1] = "FUNC " .. p end
+		else
+			local ep = epochOf(v)
+			if ep then
+				out[#out + 1] = p .. " = " .. tostring(v) .. "  (" .. fmtEpoch(ep) .. ")"
+			elseif hit then
+				out[#out + 1] = p .. " = " .. ser(v, 0)
+			end
+		end
+	end
+end
+
+local function dumpAnchor(key, a, pg)
+	if not a then
+		add("  " .. key .. ": NOT FOUND")
+		return
+	end
+	add("  " .. key .. ": " .. a:GetFullName() .. "  shown=" .. tostring(shown(a, pg)))
+	local p = a.Parent
+	if p then
+		local n = 0
+		for _, o in ipairs(p:GetDescendants()) do
+			if textObj(o) and #o.Text > 0 then
+				n = n + 1
+				if n > 12 then break end
+				add("      [" .. o.Name .. "] " .. cut(labelText(o), 60))
+			end
+		end
+	end
+end
+
+local function deepScan()
+	if scanning then return end
+	scanning = true
+	rep = {}
+	local counts = {attr = 0, mod = 0, func = 0, remote = 0}
+	if setStatus then setStatus("deep scan running...") end
+
+	local pg = playerGui()
+	add("== BANNER PEEK REPORT  " .. os.date("%Y-%m-%d %H:%M:%S") .. "  place " .. tostring(game.PlaceId) .. " ==")
+	add("now=" .. tostring(S.now) .. "  awakens=" .. tostring(S.nowAw) .. "  next=" .. tostring(S.nxt)
+		.. "  timer=" .. tostring(S.secs) .. "s  next-up hit/miss=" .. S.hit .. "/" .. S.miss)
+
+	-- 1) what the UI labels look like (to fix the readers if something is off)
+	add("")
+	add("-- UI anchors")
+	pcall(function()
+		if pg then
+			dumpAnchor("feat", anchors.feat, pg)
+			dumpAnchor("nextup", anchors.nextup, pg)
+			dumpAnchor("newpick", anchors.newpick, pg)
+		end
+	end)
+
+	-- 2) history
+	add("")
+	add("-- history (newest last): time | picked | NEXT UP announced for the following slot")
+	for i = math.max(1, #hist - 24), #hist do
+		local h = hist[i]
+		add("  " .. os.date("%m-%d %H:%M", h.t) .. " | " .. h.name .. " | " .. tostring(h.nxt))
+	end
+
+	-- 3) attributes / values / remotes
+	add("")
+	add("-- instances: attributes, Value objects, remotes (keyword or epoch-looking numbers)")
+	pcall(function()
+		local list = {}
+		local function gather(root)
+			list[#list + 1] = root
+			for _, d in ipairs(root:GetDescendants()) do list[#list + 1] = d end
+		end
+		gather(ReplicatedStorage)
+		gather(ReplicatedFirst)
+		gather(Workspace)
+		local lp = Players.LocalPlayer
+		if lp then
+			for _, c in ipairs(lp:GetChildren()) do
+				if c ~= pg then gather(c) end
+			end
+		end
+		for i, o in ipairs(list) do
+			if i % 700 == 0 then task.wait() end
+			if not alive then return end
+			local nh = keyHit(o.Name)
+			for k, v in pairs(o:GetAttributes()) do
+				local ep = epochOf(v)
+				if (nh or keyHit(k) or ep) and counts.attr < 150 then
+					counts.attr = counts.attr + 1
+					add("ATTR " .. o:GetFullName() .. " @" .. k .. " = " .. ser(v, 0) .. (ep and ("  (" .. fmtEpoch(ep) .. ")") or ""))
+				end
+			end
+			if o:IsA("ValueBase") and counts.attr < 150 then
+				local par = o.Parent
+				if nh or (par and keyHit(par.Name)) then
+					local ok, v = pcall(function() return o.Value end)
+					if ok then
+						counts.attr = counts.attr + 1
+						add("VAL  " .. o:GetFullName() .. " = " .. ser(v, 0))
+					end
+				end
+			end
+			if (o:IsA("RemoteEvent") or o:IsA("RemoteFunction")) and hasAny(o.Name, RKW) and counts.remote < 60 then
+				counts.remote = counts.remote + 1
+				add("REMOTE " .. o.ClassName .. " " .. o:GetFullName())
+			end
+		end
+	end)
+
+	-- 4) ModuleScript data
+	add("")
+	add("-- ModuleScripts (required, tables walked)")
+	pcall(function()
+		local scanAll = env.BANNERPEEK_SCAN_ALL == true
+		local i = 0
+		for _, o in ipairs(ReplicatedStorage:GetDescendants()) do
+			i = i + 1
+			if i % 300 == 0 then task.wait() end
+			if not alive then return end
+			if o:IsA("ModuleScript") and (scanAll or hasAny(o.Name, MOD_HINTS)) then
+				local data = safeRequire(o)
+				if type(data) == "table" then
+					local out = {}
+					walkTable(data, "", 1, {budget = 40000, visited = {}}, out)
+					if #out > 0 then
+						add("MODULE " .. o:GetFullName())
+						for _, l in ipairs(out) do
+							if string.sub(l, 1, 5) == "FUNC " then counts.func = counts.func + 1 else counts.mod = counts.mod + 1 end
+							add("   " .. l)
+						end
+					end
+				end
+			end
+		end
+	end)
+
+	-- 5) server pushes captured since the script started
+	add("")
+	add("-- server pushes captured (RemoteEvents with banner-like names)")
+	for _, l in ipairs(captured) do add("  " .. l) end
+
+	add("")
+	add("== VERDICT: attr/value=" .. counts.attr .. " module=" .. counts.mod .. " funcs=" .. counts.func
+		.. " remotes=" .. counts.remote .. " pushes=" .. #captured .. " ==")
+	add("If ATTR / VAL / MODULE lines list future units, a pick order, a seed or timestamps -> the future is readable.")
+	add("If they are empty -> the client only knows NEXT UP (one pick ahead); the server picks the rest.")
+
+	if writefile then pcall(writefile, REPORT_FILE, table.concat(rep, "\n")) end
+	scanning = false
+	local summary = "scan done: " .. counts.attr .. " attr/val, " .. counts.mod .. " module, " .. counts.func
+		.. " func, " .. #captured .. " pushes. COPY / SEND to share"
+	if setStatus then setStatus(summary) end
+end
+
+local function copyReport()
+	if #rep == 0 then
+		setStatus("ยังไม่ได้ scan — กด SCAN ก่อน")
+		return
+	end
+	local text = cut(table.concat(rep, "\n"), 60000)
+	if setclipboard then
+		pcall(setclipboard, text)
+		setStatus("คัดลอก report แล้ว (" .. #rep .. " บรรทัด) — วางให้ Nyx ได้เลย")
+	else
+		setStatus("executor ไม่มี setclipboard — เปิดไฟล์ " .. REPORT_FILE)
+	end
+end
+
+local function sendReport()
+	if #rep == 0 then
+		setStatus("ยังไม่ได้ scan — กด SCAN ก่อน")
+		return
+	end
+	if not (WEBHOOK and req) then
+		setStatus("ไม่มี webhook — ตั้ง SUMMON_WEBHOOK หรือ BANNERPEEK_WEBHOOK")
+		return
+	end
+	task.spawn(function()
+		local chunks, cur = {}, ""
+		for _, line in ipairs(rep) do
+			if #cur + #line + 1 > 1800 then
+				chunks[#chunks + 1] = cur
+				cur = ""
+			end
+			cur = cur .. line .. "\n"
+		end
+		if cur ~= "" then chunks[#chunks + 1] = cur end
+		local n = math.min(#chunks, 10)
+		for i = 1, n do
+			pcall(req, {
+				Url = WEBHOOK, Method = "POST", Headers = {["Content-Type"] = "application/json"},
+				Body = HttpService:JSONEncode({content = "```\n" .. chunks[i] .. "```"}),
+			})
+			task.wait(1.2)
+		end
+		setStatus("ส่ง Discord แล้ว " .. n .. " ข้อความ")
+	end)
+end
+
+-- ===== panel =====
+local function rgb(r, g, b) return Color3.fromRGB(r, g, b) end
+
+local function mk(class, props, parent)
+	local o = Instance.new(class)
+	for k, v in pairs(props) do o[k] = v end
+	if parent then o.Parent = parent end
+	return o
+end
+
+local function mount(gui)
+	pcall(function() if syn and syn.protect_gui then syn.protect_gui(gui) end end)
+	local getters = {
+		function() return gethui and gethui() end,
+		function() return game:GetService("CoreGui") end,
+		function() return Players.LocalPlayer and Players.LocalPlayer:FindFirstChildOfClass("PlayerGui") end,
+	}
+	for _, g in ipairs(getters) do
+		local ok, p = pcall(g)
+		if ok and p then
+			local ok2 = pcall(function() gui.Parent = p end)
+			if ok2 and gui.Parent == p then return true end
+		end
+	end
+	return false
+end
+
+local function render()
+	if not infoLabel then return end
+	local L = {}
+	local old = stale()
+	local r = remaining()
+	L[#L + 1] = "<b>STANDARD</b>" .. (old and "  <font color=\"#FFB05A\">(ค่าเก่า — เปิดหน้า Standard)</font>" or "")
+	L[#L + 1] = "NOW   <font color=\"#FFD166\">" .. esc(S.now or "?") .. "</font>"
+	if S.nowAw then L[#L + 1] = "        <font color=\"#9AA0B8\">→ " .. esc(S.nowAw) .. "</font>" end
+	L[#L + 1] = "NEXT  <font color=\"#7CFFB2\">" .. esc(S.nxt or "?") .. "</font>"
+	if r then
+		L[#L + 1] = "เปลี่ยนใน <b>" .. mmss(r) .. "</b>  (" .. os.date("%H:%M:%S", os.time() + math.floor(r)) .. ")"
+	else
+		L[#L + 1] = "เปลี่ยนใน ?  (ยังไม่เห็นป้าย NEW PICK IN)"
+	end
+	L[#L + 1] = ""
+	L[#L + 1] = "<b>ตารางเปลี่ยน</b>"
+	for i = 0, 3 do
+		local t = r and os.date("%H:%M", os.time() + math.floor(r) + i * ROTATE) or "--:--"
+		local who = (i == 0 and not old and S.nxt) and esc(S.nxt) or "<font color=\"#7A7F99\">??? (ยังดูไม่ได้)</font>"
+		L[#L + 1] = t .. "  " .. who
+	end
+	if #hist > 0 then
+		local names = {}
+		for i = #hist, math.max(1, #hist - 3), -1 do names[#names + 1] = esc(hist[i].name) end
+		L[#L + 1] = ""
+		L[#L + 1] = "<font color=\"#9AA0B8\">ผ่านมา: " .. table.concat(names, " ‹ ") .. "</font>"
+		L[#L + 1] = "<font color=\"#9AA0B8\">NEXT UP ตรงจริง " .. S.hit .. "/" .. (S.hit + S.miss) .. "</font>"
+	end
+	if #wanted > 0 then
+		L[#L + 1] = "<font color=\"#9AA0B8\">เฝ้า: " .. #wanted .. " ตัว</font>"
+	end
+	infoLabel.Text = table.concat(L, "\n")
+end
+
+local function buildPanel()
+	local W = 262
+	local cam = Workspace.CurrentCamera
+	local vh = cam and cam.ViewportSize.Y or 600
+	local H = math.min(312, math.max(220, vh - 24))
+	sg = mk("ScreenGui", {Name = "BannerPeek", ResetOnSpawn = false, DisplayOrder = 998,
+		ZIndexBehavior = Enum.ZIndexBehavior.Sibling})
+	local main = mk("Frame", {Size = UDim2.fromOffset(W, H), Position = UDim2.new(1, -W - 12, 0.5, -math.floor(H / 2)),
+		BackgroundColor3 = rgb(22, 22, 30), BorderSizePixel = 0, Active = true}, sg)
+	mk("UICorner", {CornerRadius = UDim.new(0, 10)}, main)
+	mk("UIStroke", {Color = rgb(68, 214, 160), Thickness = 1.5}, main)
+
+	local bar = mk("Frame", {Size = UDim2.new(1, 0, 0, 30), BackgroundColor3 = rgb(30, 40, 44), BorderSizePixel = 0}, main)
+	mk("UICorner", {CornerRadius = UDim.new(0, 10)}, bar)
+	mk("TextLabel", {Text = "Banner Peek", Font = Enum.Font.GothamBold, TextSize = 14, TextColor3 = rgb(255, 255, 255),
+		TextXAlignment = Enum.TextXAlignment.Left, BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(12, 0), Size = UDim2.new(1, -80, 1, 0)}, bar)
+	local btnClose = mk("TextButton", {Text = "x", Font = Enum.Font.GothamBold, TextSize = 16, TextColor3 = rgb(255, 255, 255),
+		BackgroundTransparency = 1, Position = UDim2.new(1, -32, 0, 0), Size = UDim2.fromOffset(30, 30)}, bar)
+	local btnMin = mk("TextButton", {Text = "-", Font = Enum.Font.GothamBold, TextSize = 20, TextColor3 = rgb(255, 255, 255),
+		BackgroundTransparency = 1, Position = UDim2.new(1, -62, 0, 0), Size = UDim2.fromOffset(30, 30)}, bar)
+
+	local body = mk("Frame", {Position = UDim2.fromOffset(0, 30), Size = UDim2.new(1, 0, 1, -30), BackgroundTransparency = 1}, main)
+	local scroll = mk("ScrollingFrame", {Position = UDim2.fromOffset(6, 4), Size = UDim2.new(1, -12, 1, -92),
+		BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 3,
+		CanvasSize = UDim2.new(0, 0, 0, 0), AutomaticCanvasSize = Enum.AutomaticSize.Y}, body)
+	infoLabel = mk("TextLabel", {Size = UDim2.new(1, -6, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1,
+		Font = Enum.Font.Gotham, TextSize = 13, TextColor3 = rgb(225, 228, 240), RichText = true, TextWrapped = true,
+		TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top, Text = "..."}, scroll)
+
+	local function button(text, x, w, color, fn)
+		local b = mk("TextButton", {Text = text, Font = Enum.Font.GothamBold, TextSize = 12, TextColor3 = rgb(255, 255, 255),
+			BackgroundColor3 = color, BorderSizePixel = 0, AutoButtonColor = true,
+			Position = UDim2.new(0, x, 1, -84), Size = UDim2.fromOffset(w, 28)}, body)
+		mk("UICorner", {CornerRadius = UDim.new(0, 6)}, b)
+		b.Activated:Connect(fn)
+		return b
+	end
+	local bw = math.floor((W - 12 - 12) / 3)
+	button("SCAN", 6, bw, rgb(68, 150, 255), function() task.spawn(deepScan) end)
+	button("COPY", 6 + bw + 6, bw, rgb(90, 90, 120), copyReport)
+	button(WEBHOOK and "SEND" or "SEND (-)", 6 + (bw + 6) * 2, bw, WEBHOOK and rgb(88, 101, 242) or rgb(70, 70, 86), sendReport)
+
+	statusLabel = mk("TextLabel", {Position = UDim2.new(0, 8, 1, -52), Size = UDim2.new(1, -16, 0, 48), BackgroundTransparency = 1,
+		Font = Enum.Font.Gotham, TextSize = 11, TextColor3 = rgb(160, 166, 190), TextWrapped = true,
+		TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top, Text = ""}, body)
+
+	setStatus = function(t)
+		if statusLabel then statusLabel.Text = tostring(t) end
+	end
+
+	local collapsed = false
+	btnMin.Activated:Connect(function()
+		collapsed = not collapsed
+		body.Visible = not collapsed
+		main.Size = UDim2.fromOffset(W, collapsed and 30 or H)
+	end)
+	btnClose.Activated:Connect(function() if env.BannerPeekStop then env.BannerPeekStop() end end)
+
+	-- drag by the title bar (mouse + touch)
+	local dragging, dragStart, startPos
+	bar.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging, dragStart, startPos = true, input.Position, main.Position
+			input.Changed:Connect(function()
+				if input.UserInputState == Enum.UserInputState.End then dragging = false end
+			end)
+		end
+	end)
+	conns[#conns + 1] = UserInputService.InputChanged:Connect(function(input)
+		if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+			local d = input.Position - dragStart
+			main.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+		end
+	end)
+
+	if not mount(sg) then notify("panel mount failed") end
+end
+
+-- ===== start / stop =====
+local function stop()
+	alive = false
+	for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
+	if sg then pcall(function() sg:Destroy() end) end
+	env.BannerPeekStop, env.BannerPeekScan, env.BannerPeekState = nil, nil, nil
+end
+
+env.BannerPeekStop = stop
+env.BannerPeekScan = function() task.spawn(deepScan) end
+env.BannerPeekState = function() return S, hist, rep, captured end
+
+loadWanted()
+loadHist()
+buildPanel()
+if setStatus then
+	setStatus("เปิดหน้า Summon > Standard ค้างไว้ แล้วดูค่า NOW/NEXT. กด SCAN เพื่อหาตารางล่วงหน้า")
+end
+task.spawn(function() pcall(hookRemotes) end)
+
+task.spawn(function()
+	while alive do
+		local ok, err = pcall(tick)
+		if not ok and setStatus then setStatus("tick error: " .. tostring(err)) end
+		pcall(render)
+		task.wait(1)
+	end
+end)
+
+notify("Banner Peek พร้อมแล้ว")
