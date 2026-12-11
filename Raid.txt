@@ -1,0 +1,500 @@
+-- Fast Raid (Instant Restart ตัดรอ 5 วิ) + Auto Roll + Live Tracker
+-- Zero-Hook Edition สำหรับ Delta มือถือ (ปุ่มในเกมไม่ค้าง)
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local UserInputService = game:GetService("UserInputService")
+local TeleportService = game:GetService("TeleportService")
+local GuiService = game:GetService("GuiService")
+local VirtualUser = game:GetService("VirtualUser")
+
+local LocalPlayer = Players.LocalPlayer
+local Remotes = ReplicatedStorage:WaitForChild("Remotes")
+local Shared  = ReplicatedStorage:FindFirstChild("Shared")
+
+local BattleRE = Remotes:WaitForChild("Battle")
+local RaidRF   = Remotes:WaitForChild("Raid")
+local RollRF   = Remotes:WaitForChild("Roll")
+local SpeedRF  = Remotes:FindFirstChild("Speed")
+
+-- ล้างสคริปต์เก่าถ้ารันซ้ำ
+if _G.__FastRaidConn then
+    pcall(function() _G.__FastRaidConn:Disconnect() end)
+    _G.__FastRaidConn = nil
+end
+
+-- ================= รายชื่อบอส Raid (จาก Log + Shared.Raid) =================
+local BossList = {"raid_gun", "rb_golem", "rb_twin"}
+local BossSeen = { raid_gun = true, rb_golem = true, rb_twin = true }
+
+local function addBoss(id)
+    if type(id) == "string" and id ~= "" and not BossSeen[id] then
+        BossSeen[id] = true
+        table.insert(BossList, id)
+    end
+end
+
+-- ดึงบอสเพิ่มจาก ReplicatedStorage.Shared.Raid ถ้าอ่านได้
+pcall(function()
+    if Shared and Shared:FindFirstChild("Raid") then
+        local mod = require(Shared.Raid)
+        if type(mod) == "table" then
+            local function scan(t, d)
+                if type(t) ~= "table" or d > 2 then return end
+                for k, v in pairs(t) do
+                    if type(v) == "table" then
+                        local id = v.id or v.Id or (type(k) == "string" and (k:find("raid_") or k:find("rb_")) and k)
+                        if type(id) == "string" then addBoss(id) end
+                        scan(v, d + 1)
+                    end
+                end
+            end
+            scan(mod, 0)
+        end
+    end
+end)
+
+-- ================= STATE =================
+local State = {
+    -- Fast Raid
+    FastRestart   = false,
+    Boss          = "raid_gun",
+    Tier          = 1,        -- ระดับ 1, 2, 3
+    RestartDelay  = 0.1,      -- หน่วงหลัง raidend ก่อนยิงสร้างห้องใหม่
+    FallbackLoop  = false,    -- ถ้าไม่ได้อยู่ในห้อง ให้สร้างห้องให้อัตโนมัติทุก X วิ
+
+    -- Auto Roll
+    AutoRoll      = false,
+    RollCount     = 1,
+    Banner        = "cloverrivals",
+    RollDelay     = 0.35,
+
+    -- Safety
+    AntiAFK       = true,
+    AutoRejoin    = true,
+
+    -- Live Stats
+    Wins          = 0,
+    GemsEarned    = 0,
+    CrestsEarned  = 0,
+    LastTime      = 0,
+    LastReply     = "-",
+    InBattle      = false,
+    LastEndTick   = 0,
+}
+
+local function serShort(v)
+    local t = typeof(v)
+    if t == "table" then
+        local parts, c = {}, 0
+        for k, val in pairs(v) do
+            c += 1
+            if c > 5 then table.insert(parts, "..."); break end
+            table.insert(parts, tostring(k) .. "=" .. tostring(val))
+        end
+        return "{" .. table.concat(parts, ",") .. "}"
+    end
+    return tostring(v)
+end
+
+-- Anti-AFK + Auto-Rejoin
+LocalPlayer.Idled:Connect(function()
+    if State.AntiAFK then
+        pcall(function()
+            VirtualUser:CaptureController()
+            VirtualUser:ClickButton2(Vector2.new())
+        end)
+    end
+end)
+
+pcall(function()
+    GuiService.ErrorMessageChanged:Connect(function(msg)
+        if State.AutoRejoin and msg and msg ~= "" then
+            task.wait(2)
+            pcall(function() TeleportService:Teleport(game.PlaceId, LocalPlayer) end)
+        end
+    end)
+end)
+
+-- ================= GUI (กะทัดรัดสำหรับ Delta มือถือ) =================
+local uiParent
+pcall(function() uiParent = (gethui and gethui()) or game:GetService("CoreGui") end)
+if not uiParent then uiParent = LocalPlayer:WaitForChild("PlayerGui") end
+
+for _, name in ipairs({"BattleCheck_Delta", "FastRaidHub_Delta"}) do
+    local old = uiParent:FindFirstChild(name)
+    if old then old:Destroy() end
+end
+
+local SG = Instance.new("ScreenGui")
+SG.Name = "FastRaidHub_Delta"
+SG.ResetOnSpawn = false
+SG.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+SG.DisplayOrder = 999
+SG.Parent = uiParent
+
+local C = {
+    Bg     = Color3.fromRGB(15, 18, 26),
+    Card   = Color3.fromRGB(25, 30, 44),
+    Dark   = Color3.fromRGB(20, 24, 35),
+    Border = Color3.fromRGB(54, 65, 92),
+    Text   = Color3.fromRGB(240, 244, 255),
+    Sub    = Color3.fromRGB(150, 164, 192),
+    Blue   = Color3.fromRGB(59, 130, 246),
+    Green  = Color3.fromRGB(34, 165, 95),
+    Red    = Color3.fromRGB(215, 65, 75),
+    Gold   = Color3.fromRGB(235, 180, 50),
+    Purple = Color3.fromRGB(130, 82, 220),
+}
+
+local function corner(p, r) local u = Instance.new("UICorner"); u.CornerRadius = UDim.new(0, r or 8); u.Parent = p end
+local function stroke(p, col, th) local s = Instance.new("UIStroke"); s.Color = col or C.Border; s.Thickness = th or 1; s.Parent = p end
+
+local function makeDrag(handle, target)
+    local drag, dInp, dStart, sPos
+    handle.InputBegan:Connect(function(inp)
+        if inp.UserInputType == Enum.UserInputType.MouseButton1 or inp.UserInputType == Enum.UserInputType.Touch then
+            drag = true; dStart = inp.Position; sPos = target.Position
+            inp.Changed:Connect(function() if inp.UserInputState == Enum.UserInputState.End then drag = false end end)
+        end
+    end)
+    handle.InputChanged:Connect(function(inp)
+        if inp.UserInputType == Enum.UserInputType.MouseMovement or inp.UserInputType == Enum.UserInputType.Touch then dInp = inp end
+    end)
+    UserInputService.InputChanged:Connect(function(inp)
+        if inp == dInp and drag then
+            local d = inp.Position - dStart
+            target.Position = UDim2.new(sPos.X.Scale, sPos.X.Offset + d.X, sPos.Y.Scale, sPos.Y.Offset + d.Y)
+        end
+    end)
+end
+
+local ToggleBtn = Instance.new("TextButton")
+ToggleBtn.Size = UDim2.new(0, 48, 0, 48)
+ToggleBtn.Position = UDim2.new(0, 14, 0.25, 0)
+ToggleBtn.BackgroundColor3 = C.Card
+ToggleBtn.TextColor3 = C.Text
+ToggleBtn.Font = Enum.Font.GothamBold
+ToggleBtn.TextSize = 11
+ToggleBtn.Text = "RAID"
+ToggleBtn.Parent = SG
+corner(ToggleBtn, 24); stroke(ToggleBtn, C.Gold, 2)
+makeDrag(ToggleBtn, ToggleBtn)
+
+local Main = Instance.new("Frame")
+Main.Size = UDim2.new(0, 340, 0, 325)
+Main.Position = UDim2.new(0.5, -170, 0.5, -162)
+Main.BackgroundColor3 = C.Bg
+Main.BorderSizePixel = 0
+Main.Parent = SG
+corner(Main, 12); stroke(Main, C.Border, 1.5)
+
+local Header = Instance.new("Frame")
+Header.Size = UDim2.new(1, 0, 0, 34)
+Header.BackgroundColor3 = C.Card
+Header.BorderSizePixel = 0
+Header.Parent = Main
+corner(Header, 12)
+makeDrag(Header, Main)
+
+local HTitle = Instance.new("TextLabel")
+HTitle.Size = UDim2.new(1, -40, 1, 0); HTitle.Position = UDim2.new(0, 12, 0, 0)
+HTitle.BackgroundTransparency = 1; HTitle.Text = "Fast Raid Hub (ตัดรอ 5 วิ + Auto Roll)"
+HTitle.TextColor3 = C.Text; HTitle.Font = Enum.Font.GothamBold; HTitle.TextSize = 12
+HTitle.TextXAlignment = Enum.TextXAlignment.Left; HTitle.Parent = Header
+
+local CloseBtn = Instance.new("TextButton")
+CloseBtn.Size = UDim2.new(0, 28, 0, 28); CloseBtn.Position = UDim2.new(1, -32, 0, 3)
+CloseBtn.BackgroundTransparency = 1; CloseBtn.Text = "✕"; CloseBtn.TextColor3 = C.Sub
+CloseBtn.Font = Enum.Font.GothamBold; CloseBtn.TextSize = 15; CloseBtn.Parent = Header
+
+ToggleBtn.MouseButton1Click:Connect(function() Main.Visible = not Main.Visible end)
+CloseBtn.MouseButton1Click:Connect(function() Main.Visible = false end)
+
+-- แถบสถิติเรียลไทม์
+local StatsBar = Instance.new("TextLabel")
+StatsBar.Size = UDim2.new(1, -16, 0, 22); StatsBar.Position = UDim2.new(0, 8, 0, 38)
+StatsBar.BackgroundColor3 = C.Dark; StatsBar.TextColor3 = Color3.fromRGB(120, 235, 165)
+StatsBar.Font = Enum.Font.GothamBold; StatsBar.TextSize = 10
+StatsBar.TextXAlignment = Enum.TextXAlignment.Left; StatsBar.TextTruncate = Enum.TextTruncate.AtEnd
+StatsBar.Text = " ชนะ: 0 | Gems: +0 | Crest: +0 | ล่าสุด: -"
+StatsBar.Parent = Main; corner(StatsBar, 6)
+
+local function refreshStats(extra)
+    local msg = string.format(" ชนะ:%d | Gems:+%d | Crest:+%d | %ds",
+        State.Wins, State.GemsEarned, State.CrestsEarned, State.LastTime)
+    if extra then msg = msg .. " | " .. extra end
+    StatsBar.Text = msg
+end
+
+-- แถบ 3 แท็บ
+local TabBar = Instance.new("Frame")
+TabBar.Size = UDim2.new(1, -16, 0, 28); TabBar.Position = UDim2.new(0, 8, 0, 64)
+TabBar.BackgroundColor3 = C.Dark; TabBar.Parent = Main; corner(TabBar, 8)
+local tbL = Instance.new("UIListLayout", TabBar)
+tbL.FillDirection = Enum.FillDirection.Horizontal; tbL.Padding = UDim.new(0, 4)
+tbL.HorizontalAlignment = Enum.HorizontalAlignment.Center; tbL.VerticalAlignment = Enum.VerticalAlignment.Center
+
+local Body = Instance.new("Frame")
+Body.Size = UDim2.new(1, -16, 1, -102); Body.Position = UDim2.new(0, 8, 0, 96)
+Body.BackgroundTransparency = 1; Body.Parent = Main
+
+local Pages, TabBtns = {}, {}
+local function makeTab(id, txt)
+    local b = Instance.new("TextButton")
+    b.Size = UDim2.new(0.32, 0, 0, 22); b.BackgroundColor3 = C.Dark; b.TextColor3 = C.Sub
+    b.Font = Enum.Font.GothamBold; b.TextSize = 11; b.Text = txt; b.Parent = TabBar; corner(b, 6)
+
+    local p = Instance.new("ScrollingFrame")
+    p.Size = UDim2.new(1, 0, 1, 0); p.BackgroundTransparency = 1; p.BorderSizePixel = 0
+    p.ScrollBarThickness = 3; p.AutomaticCanvasSize = Enum.AutomaticSize.Y; p.CanvasSize = UDim2.new(0,0,0,0)
+    p.Visible = false; p.Parent = Body
+    local l = Instance.new("UIListLayout", p); l.Padding = UDim.new(0, 6); l.HorizontalAlignment = Enum.HorizontalAlignment.Center
+
+    Pages[id], TabBtns[id] = p, b
+    return p, b
+end
+
+local function switchTab(active)
+    for id, p in pairs(Pages) do
+        local on = (id == active)
+        p.Visible = on
+        TabBtns[id].BackgroundColor3 = on and C.Blue or C.Dark
+        TabBtns[id].TextColor3 = on and Color3.new(1,1,1) or C.Sub
+    end
+end
+
+local PageRaid, BtnRaid = makeTab("Raid", "Fast Raid")
+local PageRoll, BtnRoll = makeTab("Roll", "Auto Roll")
+local PageMisc, BtnMisc = makeTab("Misc", "ตั้งค่า/สถานะ")
+BtnRaid.MouseButton1Click:Connect(function() switchTab("Raid") end)
+BtnRoll.MouseButton1Click:Connect(function() switchTab("Roll") end)
+BtnMisc.MouseButton1Click:Connect(function() switchTab("Misc") end)
+
+local function addLabel(parent, txt)
+    local l = Instance.new("TextLabel")
+    l.Size = UDim2.new(1, -4, 0, 15); l.BackgroundTransparency = 1
+    l.Text = txt; l.TextColor3 = C.Sub; l.Font = Enum.Font.GothamBold
+    l.TextSize = 10; l.TextXAlignment = Enum.TextXAlignment.Left; l.Parent = parent
+end
+
+-- ฟังก์ชันยิงเริ่ม Raid พร้อมเก็บคำตอบจากเซิร์ฟเวอร์
+local ReplyLbl
+local function triggerRaidStart(reason)
+    task.spawn(function()
+        local ok, r1, r2 = pcall(function()
+            return RaidRF:InvokeServer("create", State.Tier, State.Boss)
+        end)
+        local rep = ok and (serShort(r1) .. (r2 ~= nil and ("|" .. serShort(r2)) or "")) or ("ERR:" .. tostring(r1))
+        State.LastReply = string.format("[%s] create(%d,%s) => %s", reason, State.Tier, State.Boss, rep)
+        if ReplyLbl then ReplyLbl.Text = State.LastReply end
+    end)
+end
+
+-- ================= TAB 1: FAST RAID =================
+local FastBtn = Instance.new("TextButton")
+FastBtn.Size = UDim2.new(1, -4, 0, 38); FastBtn.BackgroundColor3 = C.Green
+FastBtn.TextColor3 = Color3.new(1,1,1); FastBtn.Font = Enum.Font.GothamBold; FastBtn.TextSize = 12
+FastBtn.Text = "▶ เปิด Fast Restart (จบปุ๊บเริ่มใหม่ทันที)"; FastBtn.Parent = PageRaid; corner(FastBtn, 9)
+
+FastBtn.MouseButton1Click:Connect(function()
+    State.FastRestart = not State.FastRestart
+    if State.FastRestart then
+        FastBtn.BackgroundColor3 = C.Red
+        FastBtn.Text = "■ หยุด Fast Restart"
+        refreshStats("เริ่มทันที!")
+        triggerRaidStart("start")
+    else
+        FastBtn.BackgroundColor3 = C.Green
+        FastBtn.Text = "▶ เปิด Fast Restart (จบปุ๊บเริ่มใหม่ทันที)"
+        refreshStats("หยุดแล้ว")
+    end
+end)
+
+-- แถวปรับหน่วง + ปุ่มเริ่มรอบใหม่ด้วยมือ
+local CfgRow = Instance.new("Frame")
+CfgRow.Size = UDim2.new(1, -4, 0, 28); CfgRow.BackgroundTransparency = 1; CfgRow.Parent = PageRaid
+
+local DelBtn = Instance.new("TextButton")
+DelBtn.Size = UDim2.new(0.49, 0, 1, 0); DelBtn.BackgroundColor3 = C.Card
+DelBtn.TextColor3 = C.Text; DelBtn.Font = Enum.Font.GothamBold; DelBtn.TextSize = 11
+DelBtn.Text = "หน่วงตัดรอ: 0.1s"; DelBtn.Parent = CfgRow; corner(DelBtn, 7)
+
+local Delays, dIdx = {0.05, 0.1, 0.25, 0.5, 1.0}, 2
+DelBtn.MouseButton1Click:Connect(function()
+    dIdx = (dIdx % #Delays) + 1
+    State.RestartDelay = Delays[dIdx]
+    DelBtn.Text = "หน่วงตัดรอ: " .. State.RestartDelay .. "s"
+end)
+
+local ManualBtn = Instance.new("TextButton")
+ManualBtn.Size = UDim2.new(0.49, 0, 1, 0); ManualBtn.Position = UDim2.new(0.51, 0, 0, 0)
+ManualBtn.BackgroundColor3 = C.Purple; ManualBtn.TextColor3 = Color3.new(1,1,1)
+ManualBtn.Font = Enum.Font.GothamBold; ManualBtn.TextSize = 11
+ManualBtn.Text = "⚡ กดเริ่ม 1 รอบเลย"; ManualBtn.Parent = CfgRow; corner(ManualBtn, 7)
+ManualBtn.MouseButton1Click:Connect(function()
+    triggerRaidStart("manual")
+    refreshStats("ยิงสร้างห้องแล้ว")
+end)
+
+-- เลือกระดับ 1-3
+addLabel(PageRaid, "ระดับความยาก (Tier)")
+local TierRow = Instance.new("Frame")
+TierRow.Size = UDim2.new(1, -4, 0, 26); TierRow.BackgroundTransparency = 1; TierRow.Parent = PageRaid
+local trL = Instance.new("UIListLayout", TierRow); trL.FillDirection = Enum.FillDirection.Horizontal; trL.Padding = UDim.new(0, 6)
+
+local TierBtns = {}
+local function refreshTiers()
+    for t, b in pairs(TierBtns) do
+        b.BackgroundColor3 = (State.Tier == t) and C.Gold or C.Card
+        b.TextColor3 = (State.Tier == t) and Color3.fromRGB(20, 20, 25) or C.Text
+    end
+end
+for t = 1, 3 do
+    local b = Instance.new("TextButton")
+    b.Size = UDim2.new(0.32, -2, 1, 0); b.BackgroundColor3 = C.Card
+    b.Font = Enum.Font.GothamBold; b.TextSize = 11; b.Text = "Tier " .. t; b.Parent = TierRow; corner(b, 6)
+    TierBtns[t] = b
+    b.MouseButton1Click:Connect(function() State.Tier = t; refreshTiers(); refreshStats("Tier " .. t) end)
+end
+refreshTiers()
+
+-- เลือกบอส Raid
+addLabel(PageRaid, "เลือกบอส Raid")
+local BossGrid = Instance.new("Frame")
+BossGrid.Size = UDim2.new(1, -4, 0, 0); BossGrid.AutomaticSize = Enum.AutomaticSize.Y; BossGrid.BackgroundTransparency = 1; BossGrid.Parent = PageRaid
+local bgL = Instance.new("UIGridLayout", BossGrid); bgL.CellSize = UDim2.new(0.485, 0, 0, 28); bgL.CellPadding = UDim2.new(0, 6, 0, 5)
+
+local function refreshBosses()
+    for _, c in ipairs(BossGrid:GetChildren()) do if c:IsA("TextButton") then c:Destroy() end end
+    for _, bid in ipairs(BossList) do
+        local b = Instance.new("TextButton")
+        b.BackgroundColor3 = (State.Boss == bid) and C.Blue or C.Card
+        b.TextColor3 = Color3.new(1,1,1); b.Font = Enum.Font.GothamBold; b.TextSize = 11
+        b.Text = bid; b.TextTruncate = Enum.TextTruncate.AtEnd; b.Parent = BossGrid; corner(b, 7)
+        b.MouseButton1Click:Connect(function()
+            State.Boss = bid; refreshBosses(); refreshStats("บอส: " .. bid)
+        end)
+    end
+end
+refreshBosses()
+
+-- ================= TAB 2: AUTO ROLL =================
+local RollBtn = Instance.new("TextButton")
+RollBtn.Size = UDim2.new(1, -4, 0, 38); RollBtn.BackgroundColor3 = C.Green
+RollBtn.TextColor3 = Color3.new(1,1,1); RollBtn.Font = Enum.Font.GothamBold; RollBtn.TextSize = 12
+RollBtn.Text = "▶ เริ่ม Auto Roll (cloverrivals)"; RollBtn.Parent = PageRoll; corner(RollBtn, 9)
+
+local RollRow = Instance.new("Frame")
+RollRow.Size = UDim2.new(1, -4, 0, 28); RollRow.BackgroundTransparency = 1; RollRow.Parent = PageRoll
+
+local AmtBtn = Instance.new("TextButton")
+AmtBtn.Size = UDim2.new(0.49, 0, 1, 0); AmtBtn.BackgroundColor3 = C.Card
+AmtBtn.TextColor3 = C.Text; AmtBtn.Font = Enum.Font.GothamBold; AmtBtn.TextSize = 11
+AmtBtn.Text = "จำนวน: 1x"; AmtBtn.Parent = RollRow; corner(AmtBtn, 7)
+local Amts, aIdx = {1, 3, 5, 10}, 1
+AmtBtn.MouseButton1Click:Connect(function()
+    aIdx = (aIdx % #Amts) + 1; State.RollCount = Amts[aIdx]; AmtBtn.Text = "จำนวน: " .. State.RollCount .. "x"
+end)
+
+local RDelBtn = Instance.new("TextButton")
+RDelBtn.Size = UDim2.new(0.49, 0, 1, 0); RDelBtn.Position = UDim2.new(0.51, 0, 0, 0)
+RDelBtn.BackgroundColor3 = C.Card; RDelBtn.TextColor3 = C.Text; RDelBtn.Font = Enum.Font.GothamBold; RDelBtn.TextSize = 11
+RDelBtn.Text = "หน่วง: 0.35s"; RDelBtn.Parent = RollRow; corner(RDelBtn, 7)
+local RDels, rdIdx = {0.15, 0.35, 0.7, 1.2}, 2
+RDelBtn.MouseButton1Click:Connect(function()
+    rdIdx = (rdIdx % #RDels) + 1; State.RollDelay = RDels[rdIdx]; RDelBtn.Text = "หน่วง: " .. State.RollDelay .. "s"
+end)
+
+addLabel(PageRoll, "ชื่อตู้สุ่ม (พิมพ์เปลี่ยนเองได้)")
+local BannerBox = Instance.new("TextBox")
+BannerBox.Size = UDim2.new(1, -4, 0, 30); BannerBox.BackgroundColor3 = C.Dark
+BannerBox.TextColor3 = C.Text; BannerBox.Font = Enum.Font.GothamBold; BannerBox.TextSize = 12
+BannerBox.Text = State.Banner; BannerBox.ClearTextOnFocus = false; BannerBox.Parent = PageRoll; corner(BannerBox, 7)
+BannerBox.FocusLost:Connect(function()
+    if BannerBox.Text ~= "" then
+        State.Banner = BannerBox.Text
+        if not State.AutoRoll then RollBtn.Text = "▶ เริ่ม Auto Roll (" .. State.Banner .. ")" end
+    end
+end)
+
+RollBtn.MouseButton1Click:Connect(function()
+    State.AutoRoll = not State.AutoRoll
+    if State.AutoRoll then
+        RollBtn.BackgroundColor3 = C.Red; RollBtn.Text = "■ หยุด Auto Roll"
+        task.spawn(function()
+            local c = 0
+            while State.AutoRoll do
+                pcall(function() RollRF:InvokeServer(State.RollCount, State.Banner, nil, nil, "normal") end)
+                c += 1
+                refreshStats("สุ่มแล้ว " .. c .. " รอบ")
+                task.wait(State.RollDelay)
+            end
+        end)
+    else
+        RollBtn.BackgroundColor3 = C.Green; RollBtn.Text = "▶ เริ่ม Auto Roll (" .. State.Banner .. ")"
+    end
+end)
+
+-- ================= TAB 3: ตั้งค่า / สถานะ =================
+local function addToggle(parent, txt, def, cb)
+    local b = Instance.new("TextButton")
+    b.Size = UDim2.new(1, -4, 0, 30); b.BackgroundColor3 = def and C.Green or C.Card
+    b.TextColor3 = Color3.new(1,1,1); b.Font = Enum.Font.GothamBold; b.TextSize = 11
+    b.Text = txt .. (def and " : ON" or " : OFF"); b.Parent = parent; corner(b, 7)
+    local s = def
+    b.MouseButton1Click:Connect(function()
+        s = not s
+        b.BackgroundColor3 = s and C.Green or C.Card
+        b.Text = txt .. (s and " : ON" or " : OFF")
+        cb(s)
+    end)
+    return b
+end
+
+addToggle(PageMisc, "Anti-AFK กันหลุด 20 นาที", State.AntiAFK, function(v) State.AntiAFK = v end)
+addToggle(PageMisc, "Auto-Rejoin หลุดแล้วเข้าใหม่", State.AutoRejoin, function(v) State.AutoRejoin = v end)
+
+addLabel(PageMisc, "คำตอบจากเซิร์ฟเวอร์ล่าสุด (ใช้เช็กว่าตัดรอ 5 วิผ่านไหม)")
+ReplyLbl = Instance.new("TextLabel")
+ReplyLbl.Size = UDim2.new(1, -4, 0, 44); ReplyLbl.BackgroundColor3 = C.Dark
+ReplyLbl.TextColor3 = C.Gold; ReplyLbl.Font = Enum.Font.Code; ReplyLbl.TextSize = 10
+ReplyLbl.TextWrapped = true; ReplyLbl.TextXAlignment = Enum.TextXAlignment.Left; ReplyLbl.TextYAlignment = Enum.TextYAlignment.Top
+ReplyLbl.Text = " ยังไม่ได้ยิงคำสั่ง"; ReplyLbl.Parent = PageMisc; corner(ReplyLbl, 7)
+
+local CopyRepBtn = Instance.new("TextButton")
+CopyRepBtn.Size = UDim2.new(1, -4, 0, 28); CopyRepBtn.BackgroundColor3 = C.Blue
+CopyRepBtn.TextColor3 = Color3.new(1,1,1); CopyRepBtn.Font = Enum.Font.GothamBold; CopyRepBtn.TextSize = 11
+CopyRepBtn.Text = "📋 ก๊อปคำตอบเซิร์ฟเวอร์"; CopyRepBtn.Parent = PageMisc; corner(CopyRepBtn, 7)
+CopyRepBtn.MouseButton1Click:Connect(function()
+    pcall(function()
+        if setclipboard then setclipboard(State.LastReply) elseif toclipboard then toclipboard(State.LastReply) end
+    end)
+    refreshStats("คัดลอกแล้ว!")
+end)
+
+-- ================= ดักฟัง Battle.OnClientEvent (ตัดรอ 5 วิทันทีที่จบ) =================
+_G.__FastRaidConn = BattleRE.OnClientEvent:Connect(function(ev, data)
+    if ev == "crestToken" and type(data) == "table" then
+        State.CrestsEarned += (tonumber(data.n) or 0)
+        refreshStats()
+    elseif ev == "raidend" and type(data) == "table" then
+        State.Wins += 1
+        State.GemsEarned += (tonumber(data.gems) or 0)
+        State.LastTime = tonumber(data.time) or 0
+        State.LastEndTick = os.clock()
+        if type(data.boss) == "string" then addBoss(data.boss) end
+        refreshStats("จบตา! กำลังเริ่มใหม่...")
+
+        if State.FastRestart then
+            task.spawn(function()
+                task.wait(State.RestartDelay)
+                if State.FastRestart then
+                    triggerRaidStart("fast")
+                end
+            end)
+        end
+    end
+end)
+
+switchTab("Raid")
