@@ -1,0 +1,1091 @@
+-- PixelTD Hunter & Anti-Kick Hub v3 (Delta Mobile)
+-- Deep Map/Difficulty/Unit-Drop Scanner + Auto Farm Normal & Shiny + Anti-Disconnect
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local UserInputService = game:GetService("UserInputService")
+local TeleportService = game:GetService("TeleportService")
+local GuiService = game:GetService("GuiService")
+local VirtualUser = game:GetService("VirtualUser")
+
+local LocalPlayer = Players.LocalPlayer
+local Remotes = ReplicatedStorage:WaitForChild("PixelTDRemotes")
+
+local GetData       = Remotes:FindFirstChild("GetData")
+local PartyOpen     = Remotes:WaitForChild("PartyOpen")
+local PartyLaunch   = Remotes:WaitForChild("PartyLaunch")
+local StartRun      = Remotes:WaitForChild("StartRun")
+local WaveCleared   = Remotes:WaitForChild("WaveCleared")
+local SaveRunResult = Remotes:WaitForChild("SaveRunResult")
+local RunRewards    = Remotes:FindFirstChild("RunRewards")
+local DataChanged   = Remotes:FindFirstChild("DataChanged")
+local IdleTimeout   = Remotes:FindFirstChild("IdleTimeout")
+
+-- ================= STATE =================
+local State = {
+    Mode       = "Story",
+    MapId      = "HollowLands",
+    MapTitle   = "HOLLOW LANDS",
+    Act        = 3,
+    Difficulty = "easy",
+    UnitName   = "Magician",
+    MaxWaves   = 5,
+    Kills      = 54,
+
+    -- ค่ากันหลุด (ปลอดภัยสำหรับ Delta มือถือ)
+    WaveDelay   = 0.25,
+    LoopDelay   = 1.20,
+    RestEvery   = 10,   -- พักทุกๆ N รอบ กันเซิร์ฟเวอร์เตะ
+    RestSeconds = 2.0,
+    SkipWaves   = false,
+
+    -- โหมดทำงาน
+    AutoHunt    = false, -- ล่าตัวดรอป + Shiny อัตโนมัติทีละด่าน
+    AutoFarm    = false, -- ฟาร์มด่านที่เลือกเดี่ยวๆ
+    NeedShiny   = true,  -- true = ต้องได้ทั้งปกติและ Shiny ถึงจะข้ามด่าน
+    AntiAFK     = true,
+    BlockIdle   = true,
+    AutoRejoin  = true,
+
+    RunsDone    = 0,
+    Rewards     = 0,
+    StatusText  = "พร้อมใช้งาน — กด 'สแกนลึก' เพื่อหาด่านทั้งหมด",
+}
+
+-- ฐานข้อมูลที่สแกนได้
+local ModesList = {"Story", "Infinite", "Raid", "Challenge", "Event", "Legend", "BossRush"}
+local DiffsList = {"easy", "normal", "hard", "nightmare"}
+local MapsDB    = {
+    { id = "HollowLands", title = "Hollow Lands", mode = "Story", maxAct = 6, waves = 5 }
+}
+local DropStages = {} -- { key, mode, mapId, mapTitle, act, difficulty, waves, unitName, chance }
+
+local OwnedNormal = {} -- [lowerUnitName] = true
+local OwnedShiny  = {} -- [lowerUnitName] = true
+
+local ModeSeen, DiffSeen, MapSeen, DropSeen = {}, {}, {}, {}
+for _, m in ipairs(ModesList) do ModeSeen[string.lower(m)] = true end
+for _, d in ipairs(DiffsList) do DiffSeen[string.lower(d)] = true end
+MapSeen["hollowlands"] = true
+
+local function addMode(name)
+    if type(name) ~= "string" or #name < 2 or #name > 24 then return end
+    local k = string.lower(name)
+    if not ModeSeen[k] then
+        ModeSeen[k] = true
+        table.insert(ModesList, name)
+    end
+end
+
+local function addDiff(name)
+    if type(name) ~= "string" or #name < 2 or #name > 24 then return end
+    local k = string.lower(name)
+    if not DiffSeen[k] then
+        DiffSeen[k] = true
+        table.insert(DiffsList, name)
+    end
+end
+
+local function addMap(id, title, mode, maxAct, waves)
+    if type(id) ~= "string" or #id < 2 or #id > 36 then return false end
+    local k = string.lower(id)
+    if MapSeen[k] then return false end
+    MapSeen[k] = true
+    table.insert(MapsDB, {
+        id = id,
+        title = (type(title) == "string" and title ~= "") and title or id,
+        mode = mode or "Story",
+        maxAct = tonumber(maxAct) or 6,
+        waves = tonumber(waves) or 5,
+    })
+    return true
+end
+
+local function addDropStage(info)
+    if not info or type(info.mapId) ~= "string" or type(info.unitName) ~= "string" then return false end
+    if info.unitName == "" or #info.unitName > 40 then return false end
+    local key = string.lower(string.format("%s|%s|%s|%s|%s",
+        tostring(info.mode or "Story"),
+        info.mapId,
+        tostring(info.act or 1),
+        tostring(info.difficulty or "easy"),
+        info.unitName
+    ))
+    if DropSeen[key] then return false end
+    DropSeen[key] = true
+    table.insert(DropStages, {
+        key        = key,
+        mode       = info.mode or "Story",
+        mapId      = info.mapId,
+        mapTitle   = info.mapTitle or info.mapId,
+        act        = tonumber(info.act) or 1,
+        difficulty = info.difficulty or "nightmare",
+        waves      = tonumber(info.waves) or 5,
+        unitName   = info.unitName,
+        chance     = tostring(info.chance or "?"),
+    })
+    return true
+end
+
+-- ================= เช็กกระเป๋า (ตัวปกติ + Shiny) =================
+local LastRawDataKeys = {}
+
+local function parseInventoryTable(tbl, depth, visited, inShinyBucket)
+    if type(tbl) ~= "table" or depth > 5 or visited[tbl] then return end
+    visited[tbl] = true
+
+    -- เช็กว่าตารางนี้คือ object ของตัวละคร 1 ตัวหรือไม่
+    local uName = tbl.Unit or tbl.UnitName or tbl.Name or tbl.Id or tbl.unit or tbl.id or tbl.Type
+    if type(uName) == "string" and #uName >= 2 and #uName <= 36 then
+        local isShiny = inShinyBucket
+            or tbl.Shiny == true or tbl.shiny == true
+            or tbl.IsShiny == true or tbl.isShiny == true
+            or tbl.Variant == "Shiny" or tbl.variant == "shiny"
+        local hasUnitShape = (tbl.Level ~= nil or tbl.Trait ~= nil or tbl.Traits ~= nil
+            or tbl.Shiny ~= nil or tbl.shiny ~= nil or tbl.XP ~= nil or tbl.Equipped ~= nil
+            or tbl.Rarity ~= nil or tbl.Slot ~= nil)
+        if hasUnitShape or inShinyBucket then
+            local lk = string.lower(uName)
+            if isShiny then
+                OwnedShiny[lk] = true
+            else
+                OwnedNormal[lk] = true
+            end
+        end
+    end
+
+    for k, v in pairs(tbl) do
+        local ks = string.lower(tostring(k))
+        if depth == 0 then
+            LastRawDataKeys[tostring(k)] = type(v)
+        end
+        local nextShiny = inShinyBucket or string.find(ks, "shiny") ~= nil
+        if type(v) == "table" then
+            -- กรณี Index/Owned เก็บเป็น { ["HollowKnight"] = true } หรือ { ["HollowKnight"] = { normal=true, shiny=true } }
+            if string.find(ks, "index") or string.find(ks, "owned") or string.find(ks, "collection") or string.find(ks, "unlock") then
+                for uk, uv in pairs(v) do
+                    if type(uk) == "string" then
+                        local luk = string.lower(uk)
+                        if uv == true or (type(uv) == "number" and uv > 0) then
+                            if nextShiny then OwnedShiny[luk] = true else OwnedNormal[luk] = true end
+                        elseif type(uv) == "table" then
+                            if uv.Shiny or uv.shiny or uv.IsShiny then OwnedShiny[luk] = true end
+                            if uv.Normal or uv.normal or uv.Owned or uv.Count then OwnedNormal[luk] = true end
+                        end
+                    end
+                end
+            end
+            parseInventoryTable(v, depth + 1, visited, nextShiny)
+        elseif type(v) == "string" and (string.find(ks, "unit") or nextShiny) then
+            local lv = string.lower(v)
+            if nextShiny then OwnedShiny[lv] = true else OwnedNormal[lv] = true end
+        end
+    end
+end
+
+local function refreshOwnedUnits()
+    if not GetData or not GetData:IsA("RemoteFunction") then return end
+    local ok, data = pcall(function() return GetData:InvokeServer() end)
+    if ok and type(data) == "table" then
+        OwnedNormal = {}
+        OwnedShiny = {}
+        LastRawDataKeys = {}
+        parseInventoryTable(data, 0, {}, false)
+    end
+end
+
+local function isUnitComplete(unitName)
+    local lk = string.lower(unitName or "")
+    local hasNorm = OwnedNormal[lk] == true
+    local hasShin = OwnedShiny[lk] == true
+    if State.NeedShiny then
+        return hasNorm and hasShin, hasNorm, hasShin
+    else
+        return hasNorm or hasShin, hasNorm, hasShin
+    end
+end
+
+-- ================= DEEP SCANNER (หาแมพ / ความยาก / ด่านดรอปตัวละคร) =================
+local function extractDropFromEntry(entry, ctxMode, ctxMapId, ctxTitle, ctxAct, ctxDiff, ctxWaves)
+    if type(entry) ~= "table" then return end
+    local dropKeys = {"Drop", "Drops", "UnitDrop", "UnitDrops", "SecretDrop", "Secret", "RewardUnit", "BossDrop", "DropUnit", "UnitReward", "Rewards"}
+    for _, dk in ipairs(dropKeys) do
+        local dv = entry[dk] or entry[string.lower(dk)]
+        if type(dv) == "string" and #dv >= 2 then
+            addDropStage({
+                mode = ctxMode, mapId = ctxMapId, mapTitle = ctxTitle,
+                act = ctxAct, difficulty = ctxDiff, waves = ctxWaves,
+                unitName = dv, chance = entry.Chance or entry.DropChance or "?"
+            })
+        elseif type(dv) == "table" then
+            -- ตารางเดี่ยว เช่น { Unit = "HollowKnight", Chance = 1 }
+            local singleU = dv.Unit or dv.UnitName or dv.Name or dv.Id or dv.unit or dv.id
+            if type(singleU) == "string" and (dv.Chance or dv.DropChance or dv.Weight or dk ~= "Rewards") then
+                addDropStage({
+                    mode = ctxMode, mapId = ctxMapId, mapTitle = ctxTitle,
+                    act = ctxAct, difficulty = ctxDiff, waves = ctxWaves,
+                    unitName = singleU, chance = dv.Chance or dv.DropChance or dv.Rate or "?"
+                })
+            else
+                -- ตารางรายการดรอปหลายอัน
+                for subK, subV in pairs(dv) do
+                    if type(subV) == "table" then
+                        local u = subV.Unit or subV.UnitName or subV.Name or subV.Id or subV.unit or (type(subK) == "string" and subK)
+                        local isUnitDrop = (subV.Type == "Unit" or subV.Kind == "Unit" or subV.Unit ~= nil or subV.UnitName ~= nil or subV.Chance ~= nil)
+                        if type(u) == "string" and isUnitDrop and not string.find(string.lower(u), "gem") and not string.find(string.lower(u), "gold") and not string.find(string.lower(u), "coin") then
+                            addDropStage({
+                                mode = ctxMode, mapId = ctxMapId, mapTitle = ctxTitle,
+                                act = ctxAct, difficulty = ctxDiff, waves = ctxWaves,
+                                unitName = u, chance = subV.Chance or subV.DropChance or subV.Rate or "?"
+                            })
+                        end
+                    elseif type(subV) == "string" and string.find(string.lower(tostring(subK)), "unit") then
+                        addDropStage({
+                            mode = ctxMode, mapId = ctxMapId, mapTitle = ctxTitle,
+                            act = ctxAct, difficulty = ctxDiff, waves = ctxWaves,
+                            unitName = subV, chance = "?"
+                        })
+                    end
+                end
+            end
+        end
+    end
+end
+
+local function inspectCandidateTable(tbl)
+    if type(tbl) ~= "table" then return end
+
+    -- 1) หาตารางรายชื่อความยาก (ถ้ามีทั้ง easy และ nightmare ในตารางเดียวกัน ให้ดึงทุกตัวในตารางนั้นมา!)
+    local hasEasy, hasNightmare = false, false
+    local strItems = {}
+    local count = 0
+    for k, v in pairs(tbl) do
+        count += 1
+        if count > 40 then break end
+        local cand = (type(v) == "string" and v) or (type(k) == "string" and type(v) == "table" and k)
+        if cand then
+            local lc = string.lower(cand)
+            if lc == "easy" then hasEasy = true end
+            if lc == "nightmare" then hasNightmare = true end
+            table.insert(strItems, cand)
+        end
+    end
+    if hasEasy and hasNightmare and #strItems <= 15 then
+        for _, d in ipairs(strItems) do
+            addDiff(d)
+        end
+    end
+
+    -- 2) หาตารางรายชื่อโหมด
+    local hasStory = false
+    for _, s in ipairs(strItems) do
+        if string.lower(s) == "story" then hasStory = true end
+    end
+    if hasStory and #strItems >= 2 and #strItems <= 12 then
+        for _, s in ipairs(strItems) do
+            if not string.find(s, " ") or #s <= 14 then
+                addMode(s)
+            end
+        end
+    end
+
+    -- 3) หาตารางข้อมูลแมพ / ด่าน / Acts
+    local mapId = tbl.Id or tbl.id or tbl.MapId or tbl.mapId or tbl.Key or tbl.StageId
+    local title = tbl.Title or tbl.Name or tbl.DisplayName or tbl.title or tbl.name
+    local acts  = tbl.Acts or tbl.acts or tbl.Stages or tbl.Chapters
+    local waves = tbl.Waves or tbl.waves or tbl.MaxWaves
+    local mode  = tbl.Mode or tbl.mode or "Story"
+
+    if type(mapId) == "string" and (acts ~= nil or waves ~= nil or tbl.Drop ~= nil or tbl.Drops ~= nil or tbl.UnitDrop ~= nil or tbl.SecretDrop ~= nil or tbl.Path ~= nil or tbl.Waypoints ~= nil) then
+        local numWaves = (type(waves) == "number" and waves) or (type(waves) == "table" and #waves) or 5
+        local numActs  = (type(acts) == "table" and #acts) or (type(acts) == "number" and acts) or 6
+        addMode(mode)
+        addMap(mapId, title or mapId, mode, numActs, numWaves)
+
+        -- ตรวจดรอปที่ระดับแมพ
+        extractDropFromEntry(tbl, mode, mapId, title or mapId, numActs, tbl.Difficulty or "nightmare", numWaves)
+
+        -- ตรวจดรอปในแต่ละ Act
+        if type(acts) == "table" then
+            for actIdx, actData in pairs(acts) do
+                if type(actData) == "table" then
+                    local aNum = tonumber(actData.Act or actData.Id or actIdx) or 1
+                    local aWaves = (type(actData.Waves) == "number" and actData.Waves)
+                        or (type(actData.Waves) == "table" and #actData.Waves)
+                        or numWaves
+                    local aDiff = actData.Difficulty or tbl.Difficulty or "nightmare"
+                    extractDropFromEntry(actData, mode, mapId, title or mapId, aNum, aDiff, aWaves)
+                end
+            end
+        end
+    end
+end
+
+local function deepScanGame(onProgress)
+    local beforeMaps = #MapsDB
+    local beforeDiffs = #DiffsList
+    local beforeDrops = #DropStages
+
+    -- ส่วนที่ 1: สแกน ModuleScripts ใน ReplicatedStorage
+    if onProgress then onProgress("สแกน ReplicatedStorage...") end
+    for _, inst in ipairs(ReplicatedStorage:GetDescendants()) do
+        if inst:IsA("ModuleScript") then
+            local ok, res = pcall(require, inst)
+            if ok and type(res) == "table" then
+                inspectCandidateTable(res)
+                for k, v in pairs(res) do
+                    if type(v) == "table" then
+                        if type(k) == "string" and v.Id == nil and v.id == nil and v.MapId == nil and (v.Acts or v.Waves or v.Drops or v.Drop or v.UnitDrop or v.Title) then
+                            v._fallbackId = k
+                            local copy = {
+                                Id = k, Title = v.Title or v.Name or k, Mode = v.Mode or "Story",
+                                Acts = v.Acts or v.acts, Waves = v.Waves or v.waves,
+                                Drop = v.Drop, Drops = v.Drops, UnitDrop = v.UnitDrop, SecretDrop = v.SecretDrop, Rewards = v.Rewards
+                            }
+                            inspectCandidateTable(copy)
+                        else
+                            inspectCandidateTable(v)
+                        end
+                    end
+                end
+            end
+        elseif inst:IsA("Folder") then
+            local ln = string.lower(inst.Name)
+            if ln == "maps" or ln == "stages" or ln == "worlds" or ln == "raids" or ln == "events" then
+                local mMode = (ln == "raids" and "Raid") or (ln == "events" and "Event") or "Story"
+                for _, child in ipairs(inst:GetChildren()) do
+                    addMap(child.Name, child.Name, mMode, 6, 5)
+                end
+            end
+        end
+    end
+
+    -- ส่วนที่ 2: สแกนหน่วยความจำ getgc(true) แบบแบ่งจังหวะไม่ให้มือถือค้าง
+    if getgc then
+        if onProgress then onProgress("สแกนหน่วยความจำเกม (getgc)...") end
+        local ok, gcList = pcall(getgc, true)
+        if ok and type(gcList) == "table" then
+            for i, obj in ipairs(gcList) do
+                if type(obj) == "table" then
+                    pcall(inspectCandidateTable, obj)
+                end
+                if i % 1500 == 0 then
+                    task.wait()
+                end
+            end
+        end
+    end
+
+    -- ส่วนที่ 3: อัปเดตกระเป๋าผู้เล่น
+    if onProgress then onProgress("เช็กตัวละคร + Shiny ในกระเป๋า...") end
+    refreshOwnedUnits()
+
+    return (#MapsDB - beforeMaps), (#DiffsList - beforeDiffs), (#DropStages - beforeDrops)
+end
+
+-- ================= ANTI-AFK + BLOCK IDLE + AUTO-REJOIN =================
+LocalPlayer.Idled:Connect(function()
+    if State.AntiAFK then
+        pcall(function()
+            VirtualUser:CaptureController()
+            VirtualUser:ClickButton2(Vector2.new())
+        end)
+    end
+end)
+
+-- Auto-Rejoin เมื่อหลุดออกจากเซิร์ฟเวอร์
+pcall(function()
+    GuiService.ErrorMessageChanged:Connect(function(msg)
+        if State.AutoRejoin and msg and msg ~= "" then
+            task.wait(2)
+            pcall(function()
+                TeleportService:Teleport(game.PlaceId, LocalPlayer)
+            end)
+        end
+    end)
+end)
+
+-- ================= GUI (3 แท็บ โล่งๆ กดง่ายบนมือถือ) =================
+local uiParent
+pcall(function() uiParent = (gethui and gethui()) or game:GetService("CoreGui") end)
+if not uiParent then uiParent = LocalPlayer:WaitForChild("PlayerGui") end
+
+for _, oldName in ipairs({"PixelTD_DeltaHub", "PixelTD_CleanHubV2", "PixelTD_HunterV3"}) do
+    local old = uiParent:FindFirstChild(oldName)
+    if old then old:Destroy() end
+end
+
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = "PixelTD_HunterV3"
+ScreenGui.ResetOnSpawn = false
+ScreenGui.Parent = uiParent
+
+local C = {
+    Bg       = Color3.fromRGB(16, 19, 28),
+    Card     = Color3.fromRGB(26, 31, 44),
+    Dark     = Color3.fromRGB(20, 24, 35),
+    Border   = Color3.fromRGB(50, 60, 84),
+    Text     = Color3.fromRGB(240, 244, 255),
+    Sub      = Color3.fromRGB(150, 164, 192),
+    Blue     = Color3.fromRGB(59, 130, 246),
+    Green    = Color3.fromRGB(34, 165, 95),
+    Red      = Color3.fromRGB(215, 65, 75),
+    Gold     = Color3.fromRGB(235, 180, 50),
+    Purple   = Color3.fromRGB(135, 85, 225),
+}
+
+local function corner(p, r) local u = Instance.new("UICorner"); u.CornerRadius = UDim.new(0, r or 8); u.Parent = p end
+local function stroke(p, col, th) local s = Instance.new("UIStroke"); s.Color = col or C.Border; s.Thickness = th or 1; s.Parent = p end
+
+local function makeDraggable(handle, target)
+    local drag, dInput, dStart, sPos
+    handle.InputBegan:Connect(function(inp)
+        if inp.UserInputType == Enum.UserInputType.MouseButton1 or inp.UserInputType == Enum.UserInputType.Touch then
+            drag = true; dStart = inp.Position; sPos = target.Position
+            inp.Changed:Connect(function() if inp.UserInputState == Enum.UserInputState.End then drag = false end end)
+        end
+    end)
+    handle.InputChanged:Connect(function(inp)
+        if inp.UserInputType == Enum.UserInputType.MouseMovement or inp.UserInputType == Enum.UserInputType.Touch then dInput = inp end
+    end)
+    UserInputService.InputChanged:Connect(function(inp)
+        if inp == dInput and drag then
+            local d = inp.Position - dStart
+            target.Position = UDim2.new(sPos.X.Scale, sPos.X.Offset + d.X, sPos.Y.Scale, sPos.Y.Offset + d.Y)
+        end
+    end)
+end
+
+local ToggleBtn = Instance.new("TextButton")
+ToggleBtn.Size = UDim2.new(0, 50, 0, 50)
+ToggleBtn.Position = UDim2.new(0, 14, 0.22, 0)
+ToggleBtn.BackgroundColor3 = C.Card
+ToggleBtn.TextColor3 = C.Text
+ToggleBtn.Font = Enum.Font.GothamBold
+ToggleBtn.TextSize = 13
+ToggleBtn.Text = "PTD"
+ToggleBtn.Parent = ScreenGui
+corner(ToggleBtn, 25); stroke(ToggleBtn, C.Gold, 2)
+makeDraggable(ToggleBtn, ToggleBtn)
+
+local Main = Instance.new("Frame")
+Main.Size = UDim2.new(0, 340, 0, 325)
+Main.Position = UDim2.new(0.5, -170, 0.5, -162)
+Main.BackgroundColor3 = C.Bg
+Main.BorderSizePixel = 0
+Main.Parent = ScreenGui
+corner(Main, 12); stroke(Main, C.Border, 1.5)
+
+local Header = Instance.new("Frame")
+Header.Size = UDim2.new(1, 0, 0, 36)
+Header.BackgroundColor3 = C.Card
+Header.Parent = Main
+corner(Header, 12)
+makeDraggable(Header, Main)
+
+local HTitle = Instance.new("TextLabel")
+HTitle.Size = UDim2.new(1, -48, 1, 0)
+HTitle.Position = UDim2.new(0, 12, 0, 0)
+HTitle.BackgroundTransparency = 1
+HTitle.Text = "PixelTD Hunter v3 | Anti-Kick"
+HTitle.TextColor3 = C.Text
+HTitle.Font = Enum.Font.GothamBold
+HTitle.TextSize = 13
+HTitle.TextXAlignment = Enum.TextXAlignment.Left
+HTitle.Parent = Header
+
+local CloseBtn = Instance.new("TextButton")
+CloseBtn.Size = UDim2.new(0, 30, 0, 30)
+CloseBtn.Position = UDim2.new(1, -34, 0, 3)
+CloseBtn.BackgroundTransparency = 1
+CloseBtn.Text = "✕"
+CloseBtn.TextColor3 = C.Sub
+CloseBtn.Font = Enum.Font.GothamBold
+CloseBtn.TextSize = 15
+CloseBtn.Parent = Header
+
+ToggleBtn.MouseButton1Click:Connect(function() Main.Visible = not Main.Visible end)
+CloseBtn.MouseButton1Click:Connect(function() Main.Visible = false end)
+
+-- แถบสถานะบนสุด (เห็นตลอดทุกแท็บ)
+local StatusBar = Instance.new("TextLabel")
+StatusBar.Size = UDim2.new(1, -16, 0, 22)
+StatusBar.Position = UDim2.new(0, 8, 0, 40)
+StatusBar.BackgroundColor3 = C.Dark
+StatusBar.TextColor3 = Color3.fromRGB(120, 235, 165)
+StatusBar.Font = Enum.Font.GothamMedium
+StatusBar.TextSize = 10
+StatusBar.TextTruncate = Enum.TextTruncate.AtEnd
+StatusBar.Text = State.StatusText
+StatusBar.Parent = Main
+corner(StatusBar, 6)
+
+local function setStatus(msg)
+    State.StatusText = msg
+    StatusBar.Text = string.format(" %s | รอบ: %d | รางวัล: %d", msg, State.RunsDone, State.Rewards)
+end
+
+-- แถบ 3 แท็บ
+local TabBar = Instance.new("Frame")
+TabBar.Size = UDim2.new(1, -16, 0, 28)
+TabBar.Position = UDim2.new(0, 8, 0, 66)
+TabBar.BackgroundColor3 = C.Dark
+TabBar.Parent = Main
+corner(TabBar, 8)
+local tbLayout = Instance.new("UIListLayout", TabBar)
+tbLayout.FillDirection = Enum.FillDirection.Horizontal
+tbLayout.Padding = UDim.new(0, 4)
+tbLayout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+tbLayout.VerticalAlignment = Enum.VerticalAlignment.Center
+
+local Body = Instance.new("Frame")
+Body.Size = UDim2.new(1, -16, 1, -104)
+Body.Position = UDim2.new(0, 8, 0, 98)
+Body.BackgroundTransparency = 1
+Body.Parent = Main
+
+local Pages, TabBtns = {}, {}
+local function makeTab(id, text)
+    local b = Instance.new("TextButton")
+    b.Size = UDim2.new(0.32, 0, 0, 22)
+    b.BackgroundColor3 = C.Dark
+    b.TextColor3 = C.Sub
+    b.Font = Enum.Font.GothamBold
+    b.TextSize = 11
+    b.Text = text
+    b.Parent = TabBar
+    corner(b, 6)
+
+    local p = Instance.new("ScrollingFrame")
+    p.Size = UDim2.new(1, 0, 1, 0)
+    p.BackgroundTransparency = 1
+    p.BorderSizePixel = 0
+    p.ScrollBarThickness = 3
+    p.AutomaticCanvasSize = Enum.AutomaticSize.Y
+    p.CanvasSize = UDim2.new(0, 0, 0, 0)
+    p.Visible = false
+    p.Parent = Body
+    local l = Instance.new("UIListLayout", p)
+    l.Padding = UDim.new(0, 6)
+    l.HorizontalAlignment = Enum.HorizontalAlignment.Center
+
+    Pages[id], TabBtns[id] = p, b
+    return p, b
+end
+
+local function switchTab(active)
+    for id, p in pairs(Pages) do
+        local on = (id == active)
+        p.Visible = on
+        TabBtns[id].BackgroundColor3 = on and C.Blue or C.Dark
+        TabBtns[id].TextColor3 = on and Color3.new(1,1,1) or C.Sub
+    end
+end
+
+local PageHunt, BtnHunt = makeTab("Hunt", "ล่าตัว+Shiny")
+local PageMaps, BtnMaps = makeTab("Maps", "เลือกด่าน")
+local PageSafe, BtnSafe = makeTab("Safe", "กันหลุด/สแกน")
+BtnHunt.MouseButton1Click:Connect(function() switchTab("Hunt") end)
+BtnMaps.MouseButton1Click:Connect(function() switchTab("Maps") end)
+BtnSafe.MouseButton1Click:Connect(function() switchTab("Safe") end)
+
+local refreshDropListUI, refreshMapUI
+
+-- ================= TAB 1: ล่าตัวละคร + Shiny =================
+local HuntBtn = Instance.new("TextButton")
+HuntBtn.Size = UDim2.new(1, -4, 0, 38)
+HuntBtn.BackgroundColor3 = C.Purple
+HuntBtn.TextColor3 = Color3.new(1,1,1)
+HuntBtn.Font = Enum.Font.GothamBold
+HuntBtn.TextSize = 13
+HuntBtn.Text = "★ เริ่มล่าตัวดรอป + Shiny ให้ครบทุกด่าน"
+HuntBtn.Parent = PageHunt
+corner(HuntBtn, 9)
+
+local HuntOptRow = Instance.new("Frame")
+HuntOptRow.Size = UDim2.new(1, -4, 0, 28)
+HuntOptRow.BackgroundTransparency = 1
+HuntOptRow.Parent = PageHunt
+
+local ShinyToggle = Instance.new("TextButton")
+ShinyToggle.Size = UDim2.new(0.49, 0, 1, 0)
+ShinyToggle.BackgroundColor3 = C.Green
+ShinyToggle.TextColor3 = Color3.new(1,1,1)
+ShinyToggle.Font = Enum.Font.GothamBold
+ShinyToggle.TextSize = 11
+ShinyToggle.Text = "เอาถึง Shiny : ON"
+ShinyToggle.Parent = HuntOptRow
+corner(ShinyToggle, 7)
+
+ShinyToggle.MouseButton1Click:Connect(function()
+    State.NeedShiny = not State.NeedShiny
+    ShinyToggle.BackgroundColor3 = State.NeedShiny and C.Green or C.Card
+    ShinyToggle.Text = "เอาถึง Shiny : " .. (State.NeedShiny and "ON" or "OFF")
+    if refreshDropListUI then refreshDropListUI() end
+end)
+
+local RescanBtn1 = Instance.new("TextButton")
+RescanBtn1.Size = UDim2.new(0.49, 0, 1, 0)
+RescanBtn1.Position = UDim2.new(0.51, 0, 0, 0)
+RescanBtn1.BackgroundColor3 = C.Card
+RescanBtn1.TextColor3 = C.Gold
+RescanBtn1.Font = Enum.Font.GothamBold
+RescanBtn1.TextSize = 11
+RescanBtn1.Text = "↻ สแกนด่านดรอปใหม่"
+RescanBtn1.Parent = HuntOptRow
+corner(RescanBtn1, 7); stroke(RescanBtn1, C.Gold, 1)
+
+local DropListFrame = Instance.new("Frame")
+DropListFrame.Size = UDim2.new(1, -4, 0, 0)
+DropListFrame.AutomaticSize = Enum.AutomaticSize.Y
+DropListFrame.BackgroundTransparency = 1
+DropListFrame.Parent = PageHunt
+local dlLayout = Instance.new("UIListLayout", DropListFrame)
+dlLayout.Padding = UDim.new(0, 5)
+
+refreshDropListUI = function()
+    for _, ch in ipairs(DropListFrame:GetChildren()) do
+        if ch:IsA("GuiObject") then ch:Destroy() end
+    end
+    if #DropStages == 0 then
+        local empty = Instance.new("TextLabel")
+        empty.Size = UDim2.new(1, 0, 0, 58)
+        empty.BackgroundColor3 = C.Card
+        empty.TextColor3 = C.Sub
+        empty.Font = Enum.Font.Gotham
+        empty.TextSize = 11
+        empty.TextWrapped = true
+        empty.Text = "ยังไม่เจอด่านดรอปตัวละครอัตโนมัติ\n1. กดปุ่ม 'สแกนด่านดรอปใหม่' ด้านบน\n2. หรือไปแท็บ 'กันหลุด/สแกน' กด 'คัดลอกผลสแกน (Dump)' ส่งมาให้เพิ่มให้ตรงแมพ"
+        empty.Parent = DropListFrame
+        corner(empty, 8)
+        return
+    end
+
+    for _, d in ipairs(DropStages) do
+        local done, hasN, hasS = isUnitComplete(d.unitName)
+        local row = Instance.new("TextButton")
+        row.Size = UDim2.new(1, 0, 0, 44)
+        row.BackgroundColor3 = done and Color3.fromRGB(24, 52, 38) or C.Card
+        row.Text = ""
+        row.Parent = DropListFrame
+        corner(row, 8)
+        stroke(row, done and C.Green or C.Border, 1)
+
+        local top = Instance.new("TextLabel")
+        top.Size = UDim2.new(1, -14, 0, 20)
+        top.Position = UDim2.new(0, 7, 0, 3)
+        top.BackgroundTransparency = 1
+        top.Text = string.format("%s  (%s%%)  |  ปกติ:%s  Shiny:%s",
+            d.unitName, tostring(d.chance), hasN and "✓" or "✗", hasS and "✓" or "✗")
+        top.TextColor3 = done and Color3.fromRGB(130, 240, 175) or C.Gold
+        top.Font = Enum.Font.GothamBold
+        top.TextSize = 11
+        top.TextXAlignment = Enum.TextXAlignment.Left
+        top.TextTruncate = Enum.TextTruncate.AtEnd
+        top.Parent = row
+
+        local bot = Instance.new("TextLabel")
+        bot.Size = UDim2.new(1, -14, 0, 18)
+        bot.Position = UDim2.new(0, 7, 0, 22)
+        bot.BackgroundTransparency = 1
+        bot.Text = string.format("%s • %s Act %d • %s (%d เวฟ) [กดเพื่อเลือกด่านนี้]",
+            d.mode, d.mapTitle, d.act, string.upper(d.difficulty), d.waves)
+        bot.TextColor3 = C.Sub
+        bot.Font = Enum.Font.Gotham
+        bot.TextSize = 10
+        bot.TextXAlignment = Enum.TextXAlignment.Left
+        bot.TextTruncate = Enum.TextTruncate.AtEnd
+        bot.Parent = row
+
+        row.MouseButton1Click:Connect(function()
+            State.Mode = d.mode
+            State.MapId = d.mapId
+            State.MapTitle = string.upper(d.mapTitle)
+            State.Act = d.act
+            State.Difficulty = d.difficulty
+            State.MaxWaves = d.waves
+            if refreshMapUI then refreshMapUI() end
+            setStatus("เลือกด่านดรอป: " .. d.unitName)
+        end)
+    end
+end
+
+-- ================= TAB 2: เลือกด่าน / โหมด / ความยาก =================
+local SingleFarmBtn = Instance.new("TextButton")
+SingleFarmBtn.Size = UDim2.new(1, -4, 0, 34)
+SingleFarmBtn.BackgroundColor3 = C.Green
+SingleFarmBtn.TextColor3 = Color3.new(1,1,1)
+SingleFarmBtn.Font = Enum.Font.GothamBold
+SingleFarmBtn.TextSize = 12
+SingleFarmBtn.Text = "▶ ฟาร์มเฉพาะด่านที่เลือกด้านล่าง"
+SingleFarmBtn.Parent = PageMaps
+corner(SingleFarmBtn, 8)
+
+local function addLabel(parent, txt)
+    local l = Instance.new("TextLabel")
+    l.Size = UDim2.new(1, -4, 0, 16)
+    l.BackgroundTransparency = 1
+    l.Text = txt
+    l.TextColor3 = C.Sub
+    l.Font = Enum.Font.GothamBold
+    l.TextSize = 11
+    l.TextXAlignment = Enum.TextXAlignment.Left
+    l.Parent = parent
+end
+
+addLabel(PageMaps, "โหมด (Mode)")
+local ModeGrid = Instance.new("Frame")
+ModeGrid.Size = UDim2.new(1, -4, 0, 0); ModeGrid.AutomaticSize = Enum.AutomaticSize.Y; ModeGrid.BackgroundTransparency = 1; ModeGrid.Parent = PageMaps
+local mgL = Instance.new("UIGridLayout", ModeGrid); mgL.CellSize = UDim2.new(0.315, 0, 0, 26); mgL.CellPadding = UDim2.new(0, 5, 0, 5)
+
+addLabel(PageMaps, "ความยาก (ดึงระดับนอกเหนือจาก Nightmare อัตโนมัติ)")
+local DiffGrid = Instance.new("Frame")
+DiffGrid.Size = UDim2.new(1, -4, 0, 0); DiffGrid.AutomaticSize = Enum.AutomaticSize.Y; DiffGrid.BackgroundTransparency = 1; DiffGrid.Parent = PageMaps
+local dgL = Instance.new("UIGridLayout", DiffGrid); dgL.CellSize = UDim2.new(0.315, 0, 0, 26); dgL.CellPadding = UDim2.new(0, 5, 0, 5)
+
+-- ช่องพิมพ์ความยากเองเผื่อมีระดับพิเศษ
+local CustomDiffBox = Instance.new("TextBox")
+CustomDiffBox.Size = UDim2.new(1, -4, 0, 26)
+CustomDiffBox.BackgroundColor3 = C.Dark
+CustomDiffBox.PlaceholderText = "พิมพ์เพิ่มความยากเอง (เช่น hell / insane) แล้วกด Enter"
+CustomDiffBox.PlaceholderColor3 = C.Sub
+CustomDiffBox.Text = ""
+CustomDiffBox.TextColor3 = C.Text
+CustomDiffBox.Font = Enum.Font.Gotham
+CustomDiffBox.TextSize = 11
+CustomDiffBox.Parent = PageMaps
+corner(CustomDiffBox, 6)
+CustomDiffBox.FocusLost:Connect(function()
+    if CustomDiffBox.Text ~= "" then
+        addDiff(CustomDiffBox.Text)
+        State.Difficulty = CustomDiffBox.Text
+        CustomDiffBox.Text = ""
+        refreshMapUI()
+        setStatus("เพิ่มความยาก: " .. State.Difficulty)
+    end
+end)
+
+addLabel(PageMaps, "แมพ (Map)")
+local MapGrid = Instance.new("Frame")
+MapGrid.Size = UDim2.new(1, -4, 0, 0); MapGrid.AutomaticSize = Enum.AutomaticSize.Y; MapGrid.BackgroundTransparency = 1; MapGrid.Parent = PageMaps
+local mapL = Instance.new("UIGridLayout", MapGrid); mapL.CellSize = UDim2.new(0.485, 0, 0, 28); mapL.CellPadding = UDim2.new(0, 6, 0, 6)
+
+local AWRow = Instance.new("Frame")
+AWRow.Size = UDim2.new(1, -4, 0, 30); AWRow.BackgroundTransparency = 1; AWRow.Parent = PageMaps
+local function miniCounter(xPos, label, getV, setV, minV, maxV)
+    local f = Instance.new("Frame")
+    f.Size = UDim2.new(0.485, 0, 1, 0); f.Position = UDim2.new(xPos, 0, 0, 0)
+    f.BackgroundColor3 = C.Card; f.Parent = AWRow; corner(f, 7)
+    local t = Instance.new("TextLabel")
+    t.Size = UDim2.new(0.5, 0, 1, 0); t.Position = UDim2.new(0, 8, 0, 0); t.BackgroundTransparency = 1
+    t.TextColor3 = C.Text; t.Font = Enum.Font.GothamBold; t.TextSize = 11; t.TextXAlignment = Enum.TextXAlignment.Left; t.Parent = f
+    local function upd() t.Text = label .. ": " .. tostring(getV()) end
+    local bm = Instance.new("TextButton"); bm.Size = UDim2.new(0, 26, 0, 22); bm.Position = UDim2.new(1, -58, 0.5, -11); bm.BackgroundColor3 = C.Dark; bm.Text = "-"; bm.TextColor3 = C.Text; bm.Font = Enum.Font.GothamBold; bm.Parent = f; corner(bm, 5)
+    local bp = Instance.new("TextButton"); bp.Size = UDim2.new(0, 26, 0, 22); bp.Position = UDim2.new(1, -28, 0.5, -11); bp.BackgroundColor3 = C.Dark; bp.Text = "+"; bp.TextColor3 = C.Text; bp.Font = Enum.Font.GothamBold; bp.Parent = f; corner(bp, 5)
+    bm.MouseButton1Click:Connect(function() setV(math.clamp(getV() - 1, minV, maxV)); upd() end)
+    bp.MouseButton1Click:Connect(function() setV(math.clamp(getV() + 1, minV, maxV)); upd() end)
+    upd()
+    return upd
+end
+local syncAct  = miniCounter(0, "Act", function() return State.Act end, function(v) State.Act = v end, 1, 20)
+local syncWave = miniCounter(0.515, "Wave", function() return State.MaxWaves end, function(v) State.MaxWaves = v end, 1, 100)
+
+refreshMapUI = function()
+    for _, ch in ipairs(ModeGrid:GetChildren()) do if ch:IsA("TextButton") then ch:Destroy() end end
+    for _, ch in ipairs(DiffGrid:GetChildren()) do if ch:IsA("TextButton") then ch:Destroy() end end
+    for _, ch in ipairs(MapGrid:GetChildren())  do if ch:IsA("TextButton") then ch:Destroy() end end
+
+    for _, m in ipairs(ModesList) do
+        local b = Instance.new("TextButton")
+        b.BackgroundColor3 = (State.Mode == m) and C.Blue or C.Card
+        b.TextColor3 = C.Text; b.Font = Enum.Font.GothamBold; b.TextSize = 10; b.Text = m; b.Parent = ModeGrid; corner(b, 6)
+        b.MouseButton1Click:Connect(function() State.Mode = m; refreshMapUI(); setStatus("โหมด: " .. m) end)
+    end
+    for _, d in ipairs(DiffsList) do
+        local b = Instance.new("TextButton")
+        local act = (string.lower(State.Difficulty) == string.lower(d))
+        b.BackgroundColor3 = act and C.Red or C.Card
+        b.TextColor3 = C.Text; b.Font = Enum.Font.GothamBold; b.TextSize = 10; b.Text = string.upper(d); b.Parent = DiffGrid; corner(b, 6)
+        b.MouseButton1Click:Connect(function() State.Difficulty = d; refreshMapUI(); setStatus("ความยาก: " .. d) end)
+    end
+    for _, mp in ipairs(MapsDB) do
+        local b = Instance.new("TextButton")
+        local act = (State.MapId == mp.id)
+        b.BackgroundColor3 = act and C.Green or C.Card
+        b.TextColor3 = C.Text; b.Font = Enum.Font.GothamBold; b.TextSize = 10; b.Text = mp.title; b.TextTruncate = Enum.TextTruncate.AtEnd; b.Parent = MapGrid; corner(b, 6)
+        b.MouseButton1Click:Connect(function()
+            State.MapId = mp.id; State.MapTitle = string.upper(mp.title); State.MaxWaves = mp.waves or 5
+            syncWave(); refreshMapUI(); setStatus("แมพ: " .. mp.title)
+        end)
+    end
+    syncAct(); syncWave()
+end
+
+-- ================= TAB 3: กันหลุด & สแกนลึก =================
+local PresetRow = Instance.new("Frame")
+PresetRow.Size = UDim2.new(1, -4, 0, 30); PresetRow.BackgroundTransparency = 1; PresetRow.Parent = PageSafe
+local prL = Instance.new("UIListLayout", PresetRow); prL.FillDirection = Enum.FillDirection.Horizontal; prL.Padding = UDim.new(0, 5); prL.HorizontalAlignment = Enum.HorizontalAlignment.Center
+
+local function makeSafePreset(txt, wD, lD, restE, skipW, col)
+    local b = Instance.new("TextButton")
+    b.Size = UDim2.new(0.32, 0, 1, 0); b.BackgroundColor3 = col; b.TextColor3 = Color3.new(1,1,1)
+    b.Font = Enum.Font.GothamBold; b.TextSize = 10; b.Text = txt; b.Parent = PresetRow; corner(b, 7)
+    b.MouseButton1Click:Connect(function()
+        State.WaveDelay = wD; State.LoopDelay = lD; State.RestEvery = restE; State.SkipWaves = skipW
+        setStatus("ตั้งค่า: " .. txt)
+    end)
+end
+
+makeSafePreset("เซฟไม่หลุด", 0.30, 1.5, 8,  false, C.Green)
+makeSafePreset("สมดุล",      0.15, 0.8, 12, false, C.Blue)
+makeSafePreset("ไว (เสี่ยง)", 0.05, 0.35, 20, true,  C.Red)
+
+local function addSafeToggle(txt, def, cb)
+    local b = Instance.new("TextButton")
+    b.Size = UDim2.new(1, -4, 0, 32)
+    b.BackgroundColor3 = def and C.Green or C.Card
+    b.TextColor3 = C.Text; b.Font = Enum.Font.GothamBold; b.TextSize = 11
+    b.Text = txt .. (def and " : ON" or " : OFF"); b.Parent = PageSafe; corner(b, 8)
+    local s = def
+    b.MouseButton1Click:Connect(function()
+        s = not s
+        b.BackgroundColor3 = s and C.Green or C.Card
+        b.Text = txt .. (s and " : ON" or " : OFF")
+        cb(s)
+    end)
+end
+
+addSafeToggle("บล็อก IdleTimeout (กันโดนเตะ)", State.BlockIdle, function(v) State.BlockIdle = v end)
+addSafeToggle("Auto-Rejoin (หลุดแล้วเข้าใหม่เอง)", State.AutoRejoin, function(v) State.AutoRejoin = v end)
+addSafeToggle("Anti-AFK กันหลุด 20 นาที", State.AntiAFK, function(v) State.AntiAFK = v end)
+
+local DeepScanBtn = Instance.new("TextButton")
+DeepScanBtn.Size = UDim2.new(1, -4, 0, 34)
+DeepScanBtn.BackgroundColor3 = C.Blue
+DeepScanBtn.TextColor3 = Color3.new(1,1,1)
+DeepScanBtn.Font = Enum.Font.GothamBold
+DeepScanBtn.TextSize = 12
+DeepScanBtn.Text = "↻ สแกนลึก (หาแมพ + ความยาก + ตัวดรอป)"
+DeepScanBtn.Parent = PageSafe
+corner(DeepScanBtn, 8)
+
+local DumpBtn = Instance.new("TextButton")
+DumpBtn.Size = UDim2.new(1, -4, 0, 34)
+DumpBtn.BackgroundColor3 = C.Card
+DumpBtn.TextColor3 = C.Gold
+DumpBtn.Font = Enum.Font.GothamBold
+DumpBtn.TextSize = 11
+DumpBtn.Text = "📋 คัดลอกผลสแกน (Dump) ส่งปรับสคริปต์"
+DumpBtn.Parent = PageSafe
+corner(DumpBtn, 8); stroke(DumpBtn, C.Gold, 1)
+
+local function runScanAction()
+    task.spawn(function()
+        setStatus("กำลังสแกนลึก (รอสักครู่)...")
+        local mAdd, dAdd, drAdd = deepScanGame(function(step) setStatus(step) end)
+        refreshMapUI()
+        refreshDropListUI()
+        setStatus(string.format("เสร็จ! แมพ:%d | ความยาก:%d | ด่านดรอป:%d", #MapsDB, #DiffsList, #DropStages))
+    end)
+end
+
+RescanBtn1.MouseButton1Click:Connect(runScanAction)
+DeepScanBtn.MouseButton1Click:Connect(runScanAction)
+
+DumpBtn.MouseButton1Click:Connect(function()
+    refreshOwnedUnits()
+    local lines = {
+        "=== PIXELTD DUMP ===",
+        "Modes: " .. table.concat(ModesList, ", "),
+        "Diffs: " .. table.concat(DiffsList, ", "),
+        "Maps (" .. #MapsDB .. "):",
+    }
+    for _, m in ipairs(MapsDB) do
+        table.insert(lines, string.format(" - %s (%s) [%s] W=%d", m.id, m.title, m.mode, m.waves))
+    end
+    table.insert(lines, "Drops (" .. #DropStages .. "):")
+    for _, d in ipairs(DropStages) do
+        table.insert(lines, string.format(" - %s @ %s/%s A%d (%s) %s%%", d.unitName, d.mode, d.mapId, d.act, d.difficulty, d.chance))
+    end
+    local dataKeys = {}
+    for k, v in pairs(LastRawDataKeys) do table.insert(dataKeys, k .. ":" .. v) end
+    table.insert(lines, "GetData Keys: " .. table.concat(dataKeys, ", "))
+
+    local modules = {}
+    for _, inst in ipairs(ReplicatedStorage:GetDescendants()) do
+        if inst:IsA("ModuleScript") then table.insert(modules, inst:GetFullName()) end
+    end
+    table.insert(lines, "Modules (" .. #modules .. "): " .. table.concat(modules, " | "))
+
+    local out = table.concat(lines, "\n")
+    local copied = pcall(function()
+        if setclipboard then setclipboard(out)
+        elseif toclipboard then toclipboard(out) end
+    end)
+    setStatus(copied and "คัดลอกผล Dump ลงคลิปบอร์ดแล้ว!" or "คัดลอกไม่ได้ (ดูใน Console)")
+    print(out)
+end)
+
+-- ================= ดักจับ Remote (บล็อก IdleTimeout + จำด่านที่ผู้เล่นกดเอง) =================
+pcall(function()
+    if hookmetamethod and getnamecallmethod and checkcaller then
+        local oldNC
+        oldNC = hookmetamethod(game, "__namecall", function(self, ...)
+            if not checkcaller() and getnamecallmethod() == "FireServer" then
+                if State.BlockIdle and self == IdleTimeout then
+                    return nil
+                end
+                if self == PartyOpen or self == StartRun then
+                    local a1, a2, a3, a4, a5 = ...
+                    task.defer(function()
+                        if type(a1) == "string" and type(a2) == "string" then
+                            addMode(a1)
+                            local title = (self == PartyOpen and type(a3) == "string") and a3 or a2
+                            local act   = (self == PartyOpen) and tonumber(a4) or tonumber(a3)
+                            local diff  = (self == PartyOpen) and a5 or select(5, a1, a2, a3, a4, a5)
+                            addMap(a2, title, a1, 6, State.MaxWaves)
+                            if type(diff) == "string" then addDiff(diff); State.Difficulty = diff end
+                            State.Mode = a1; State.MapId = a2; State.MapTitle = string.upper(title)
+                            if act then State.Act = act end
+                            refreshMapUI()
+                        end
+                    end)
+                end
+            end
+            return oldNC(self, ...)
+        end)
+    end
+end)
+
+if RunRewards and RunRewards:IsA("RemoteEvent") then
+    RunRewards.OnClientEvent:Connect(function(...)
+        State.Rewards += 1
+        local args = {...}
+        parseInventoryTable(args, 0, {}, false)
+        if refreshDropListUI then task.defer(refreshDropListUI) end
+    end)
+end
+
+if DataChanged and DataChanged:IsA("RemoteEvent") then
+    DataChanged.OnClientEvent:Connect(function(payload)
+        if type(payload) == "table" then
+            parseInventoryTable(payload, 0, {}, false)
+            if refreshDropListUI then task.defer(refreshDropListUI) end
+        end
+    end)
+end
+
+-- ================= CORE RUNNER (1 รอบแบบกันหลุด) =================
+local function runOneStage(mode, mapId, act, diff, waves)
+    pcall(function()
+        StartRun:FireServer(mode, mapId, act, 1, diff, nil)
+    end)
+    if not State.SkipWaves then
+        for w = 1, waves do
+            if not (State.AutoHunt or State.AutoFarm) then return end
+            if State.WaveDelay > 0 then task.wait(State.WaveDelay) end
+            pcall(function() WaveCleared:FireServer(w) end)
+        end
+    end
+    if not (State.AutoHunt or State.AutoFarm) then return end
+    local stats = {}
+    stats[State.UnitName] = State.Kills
+    pcall(function()
+        SaveRunResult:FireServer(mode, mapId, act, diff, true, waves, State.Kills, nil, stats, nil)
+    end)
+    State.RunsDone += 1
+
+    -- พักหายใจเป็นระยะ กันโดนเซิร์ฟเวอร์เตะหลุด
+    if State.RestEvery > 0 and (State.RunsDone % State.RestEvery == 0) then
+        setStatus("พักกันหลุด " .. tostring(State.RestSeconds) .. " วิ...")
+        task.wait(State.RestSeconds)
+    else
+        task.wait(math.max(State.LoopDelay, 0.2))
+    end
+end
+
+-- ลูป 1: ล่าตัวดรอป + Shiny อัตโนมัติให้ครบทุกด่าน
+HuntBtn.MouseButton1Click:Connect(function()
+    State.AutoFarm = false
+    SingleFarmBtn.BackgroundColor3 = C.Green
+    SingleFarmBtn.Text = "▶ ฟาร์มเฉพาะด่านที่เลือกด้านล่าง"
+
+    State.AutoHunt = not State.AutoHunt
+    if State.AutoHunt then
+        HuntBtn.BackgroundColor3 = C.Red
+        HuntBtn.Text = "■ หยุดล่าตัวดรอป"
+        task.spawn(function()
+            if #DropStages == 0 then
+                deepScanGame(function(s) setStatus(s) end)
+                refreshMapUI(); refreshDropListUI()
+            end
+            if #DropStages == 0 then
+                setStatus("ไม่เจอด่านดรอป! กด Dump ส่งชื่อด่านมาได้เลย")
+                State.AutoHunt = false
+                HuntBtn.BackgroundColor3 = C.Purple
+                HuntBtn.Text = "★ เริ่มล่าตัวดรอป + Shiny ให้ครบทุกด่าน"
+                return
+            end
+
+            while State.AutoHunt do
+                refreshOwnedUnits()
+                refreshDropListUI()
+
+                -- หาด่านแรกที่ยังได้ตัว (หรือ Shiny) ไม่ครบ
+                local target = nil
+                for _, d in ipairs(DropStages) do
+                    local done = isUnitComplete(d.unitName)
+                    if not done then target = d; break end
+                end
+
+                if not target then
+                    setStatus("ครบทุกตัว (+Shiny) แล้ว! หยุดอัตโนมัติ")
+                    State.AutoHunt = false
+                    HuntBtn.BackgroundColor3 = C.Purple
+                    HuntBtn.Text = "★ เริ่มล่าตัวดรอป + Shiny ให้ครบทุกด่าน"
+                    break
+                end
+
+                setStatus(string.format("กำลังล่า: %s (%s A%d %s)", target.unitName, target.mapTitle, target.act, target.difficulty))
+                -- ลงรวดละ 5 รอบแล้วค่อยเช็กกระเป๋าใหม่ (ลดโหลด Remote กันหลุด)
+                for _ = 1, 5 do
+                    if not State.AutoHunt then break end
+                    runOneStage(target.mode, target.mapId, target.act, target.difficulty, target.waves)
+                end
+            end
+        end)
+    else
+        HuntBtn.BackgroundColor3 = C.Purple
+        HuntBtn.Text = "★ เริ่มล่าตัวดรอป + Shiny ให้ครบทุกด่าน"
+        setStatus("หยุดล่าแล้ว")
+    end
+end)
+
+-- ลูป 2: ฟาร์มด่านเดี่ยวที่เลือกเอง
+SingleFarmBtn.MouseButton1Click:Connect(function()
+    State.AutoHunt = false
+    HuntBtn.BackgroundColor3 = C.Purple
+    HuntBtn.Text = "★ เริ่มล่าตัวดรอป + Shiny ให้ครบทุกด่าน"
+
+    State.AutoFarm = not State.AutoFarm
+    if State.AutoFarm then
+        SingleFarmBtn.BackgroundColor3 = C.Red
+        SingleFarmBtn.Text = "■ หยุดฟาร์ม"
+        task.spawn(function()
+            while State.AutoFarm do
+                setStatus(string.format("ฟาร์ม %s A%d (%s)", State.MapId, State.Act, State.Difficulty))
+                runOneStage(State.Mode, State.MapId, State.Act, State.Difficulty, State.MaxWaves)
+            end
+            setStatus("หยุดฟาร์มแล้ว")
+        end)
+    else
+        SingleFarmBtn.BackgroundColor3 = C.Green
+        SingleFarmBtn.Text = "▶ ฟาร์มเฉพาะด่านที่เลือกด้านล่าง"
+    end
+end)
+
+-- เริ่มทำงานครั้งแรก
+refreshMapUI()
+refreshDropListUI()
+switchTab("Hunt")
+task.defer(runScanAction)
