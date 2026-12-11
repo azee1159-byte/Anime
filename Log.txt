@@ -1,0 +1,214 @@
+-- Battle & Victory Analyzer (เช็กว่าข้ามฉากสู้/ชนะรัวๆ ได้ไหม)
+-- Safe for Delta Mobile (Tail-call __namecall + OnClientEvent Listener)
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local UserInputService = game:GetService("UserInputService")
+
+local LocalPlayer = Players.LocalPlayer
+local Remotes = ReplicatedStorage:WaitForChild("Remotes")
+
+local IgnoreNames = { Ping = true, Fps = true, Afk = true }
+local Dangerous = {
+    GiveGems = true, AddCurrency = true, GiveReward = true,
+    GiveUnit = true, UnlockAll = true, AdminCommand = true,
+    GetAdminRights = true, Admin = true, AdminPanel = true,
+}
+
+if _G.__BattleCheckRestore then
+    pcall(_G.__BattleCheckRestore)
+    _G.__BattleCheckRestore = nil
+end
+
+local Logs = {}
+local LastInvoke = nil -- เก็บคำสั่ง Invoke ล่าสุดไว้เทสต์ดูค่าตอบกลับ
+
+local function ser(v, d)
+    d = d or 0
+    local t = typeof(v)
+    if t == "string" then return string.format("%q", #v > 60 and (v:sub(1,60) .. "...") or v)
+    elseif t == "number" or t == "boolean" or t == "nil" then return tostring(v)
+    elseif t == "Instance" then return v.Name
+    elseif t == "table" then
+        if d >= 2 then return "{...}" end
+        local p, c = {}, 0
+        for k, val in pairs(v) do
+            c += 1
+            if c > 10 then table.insert(p, "..."); break end
+            local ks = (type(k) == "number") and "" or (tostring(k) .. "=")
+            table.insert(p, ks .. ser(val, d + 1))
+        end
+        return "{" .. table.concat(p, ", ") .. "}"
+    end
+    return tostring(v)
+end
+
+local function fmtPack(pk)
+    local out = {}
+    for i = 1, pk.n do table.insert(out, ser(pk[i], 0)) end
+    return table.concat(out, ", ")
+end
+
+-- ================= GUI กะทัดรัด =================
+local uiParent
+pcall(function() uiParent = (gethui and gethui()) or game:GetService("CoreGui") end)
+if not uiParent then uiParent = LocalPlayer:WaitForChild("PlayerGui") end
+
+local old = uiParent:FindFirstChild("BattleCheck_Delta")
+if old then old:Destroy() end
+
+local SG = Instance.new("ScreenGui")
+SG.Name = "BattleCheck_Delta"; SG.ResetOnSpawn = false; SG.Parent = uiParent
+
+local function corner(p, r) local u = Instance.new("UICorner"); u.CornerRadius = UDim.new(0, r or 8); u.Parent = p end
+
+local Main = Instance.new("Frame")
+Main.Size = UDim2.new(0, 335, 0, 265)
+Main.Position = UDim2.new(0.5, -167, 0.5, -132)
+Main.BackgroundColor3 = Color3.fromRGB(16, 19, 28)
+Main.Parent = SG; corner(Main, 10)
+
+local Header = Instance.new("TextLabel")
+Header.Size = UDim2.new(1, 0, 0, 30)
+Header.BackgroundColor3 = Color3.fromRGB(26, 31, 45)
+Header.Text = "  เช็กระบบชนะด่าน (เล่นให้จบ 1 รอบแล้วก๊อป)"
+Header.TextColor3 = Color3.fromRGB(240, 244, 255)
+Header.Font = Enum.Font.GothamBold; Header.TextSize = 11
+Header.TextXAlignment = Enum.TextXAlignment.Left; Header.Parent = Header; Header.Parent = Main
+corner(Header, 10)
+
+-- ลากหน้าต่างได้
+do
+    local drag, dInp, dStart, sPos
+    Header.InputBegan:Connect(function(inp)
+        if inp.UserInputType == Enum.UserInputType.MouseButton1 or inp.UserInputType == Enum.UserInputType.Touch then
+            drag = true; dStart = inp.Position; sPos = Main.Position
+            inp.Changed:Connect(function() if inp.UserInputState == Enum.UserInputState.End then drag = false end end)
+        end
+    end)
+    Header.InputChanged:Connect(function(inp)
+        if inp.UserInputType == Enum.UserInputType.MouseMovement or inp.UserInputType == Enum.UserInputType.Touch then dInp = inp end
+    end)
+    UserInputService.InputChanged:Connect(function(inp)
+        if inp == dInp and drag then
+            local d = inp.Position - dStart
+            Main.Position = UDim2.new(sPos.X.Scale, sPos.X.Offset + d.X, sPos.Y.Scale, sPos.Y.Offset + d.Y)
+        end
+    end)
+end
+
+local HideBtn = Instance.new("TextButton")
+HideBtn.Size = UDim2.new(0, 44, 0, 44); HideBtn.Position = UDim2.new(0, 14, 0.35, 0)
+HideBtn.BackgroundColor3 = Color3.fromRGB(30, 38, 56); HideBtn.TextColor3 = Color3.new(1,1,1)
+HideBtn.Font = Enum.Font.GothamBold; HideBtn.TextSize = 11; HideBtn.Text = "CHK"
+HideBtn.Parent = SG; corner(HideBtn, 22)
+HideBtn.MouseButton1Click:Connect(function() Main.Visible = not Main.Visible end)
+
+local Row = Instance.new("Frame")
+Row.Size = UDim2.new(1, -14, 0, 28); Row.Position = UDim2.new(0, 7, 0, 36)
+Row.BackgroundTransparency = 1; Row.Parent = Main
+local rl = Instance.new("UIListLayout", Row); rl.FillDirection = Enum.FillDirection.Horizontal; rl.Padding = UDim.new(0, 4)
+
+local function mkBtn(txt, w, col)
+    local b = Instance.new("TextButton")
+    b.Size = UDim2.new(w, -3, 1, 0); b.BackgroundColor3 = col
+    b.TextColor3 = Color3.new(1,1,1); b.Font = Enum.Font.GothamBold; b.TextSize = 10
+    b.Text = txt; b.Parent = Row; corner(b, 6)
+    return b
+end
+
+local CopyBtn = mkBtn("📋 คัดลอกผล", 0.36, Color3.fromRGB(59, 130, 246))
+local TestBtn = mkBtn("⚡ เช็กค่าตอบกลับ", 0.42, Color3.fromRGB(34, 165, 95))
+local ClrBtn  = mkBtn("ล้าง", 0.22, Color3.fromRGB(200, 65, 75))
+
+local Box = Instance.new("TextBox")
+Box.Size = UDim2.new(1, -14, 1, -74); Box.Position = UDim2.new(0, 7, 0, 68)
+Box.BackgroundColor3 = Color3.fromRGB(20, 24, 36); Box.TextColor3 = Color3.fromRGB(220, 230, 250)
+Box.Font = Enum.Font.Code; Box.TextSize = 10; Box.MultiLine = true
+Box.ClearTextOnFocus = false; Box.TextEditable = false; Box.TextWrapped = true
+Box.TextXAlignment = Enum.TextXAlignment.Left; Box.TextYAlignment = Enum.TextYAlignment.Top
+Box.Text = "-- พร้อมดัก! ลองเข้าด่าน Story หรือ Raid แล้วสู้ให้ชนะ 1 รอบ --"
+Box.Parent = Main; corner(Box, 6)
+
+local function addLog(line)
+    if #Logs >= 60 then table.remove(Logs, 1) end
+    table.insert(Logs, line)
+    Box.Text = table.concat(Logs, "\n")
+end
+
+CopyBtn.MouseButton1Click:Connect(function()
+    local txt = table.concat(Logs, "\n")
+    if txt == "" then return end
+    pcall(function() if setclipboard then setclipboard(txt) elseif toclipboard then toclipboard(txt) end end)
+    Header.Text = "  คัดลอกแล้ว (" .. #Logs .. " บรรทัด) ส่งมาได้เลย!"
+end)
+
+ClrBtn.MouseButton1Click:Connect(function()
+    Logs = {}
+    Box.Text = "-- ล้างแล้ว --"
+end)
+
+-- ยิงคำสั่ง Invoke ล่าสุด 1 ครั้งเพื่อดูว่าเซิร์ฟเวอร์ตอบอะไรกลับมา (ไม่ได้ทำใน hook จึงไม่ค้าง)
+TestBtn.MouseButton1Click:Connect(function()
+    if not LastInvoke then
+        addLog("[INFO] ยังไม่มีคำสั่งเข้าด่านให้เช็ก (ลองกดเข้าด่านก่อน 1 ครั้ง)")
+        return
+    end
+    if Dangerous[LastInvoke.remote.Name] then
+        addLog("[BLOCK] บล็อก Remote เสี่ยงแบน: " .. LastInvoke.remote.Name)
+        return
+    end
+    task.spawn(function()
+        addLog("[TEST] ยิงเช็ก: " .. LastInvoke.remote.Name .. "(" .. fmtPack(LastInvoke.packed) .. ")")
+        local ok, r1, r2 = pcall(function()
+            return LastInvoke.remote:InvokeServer(table.unpack(LastInvoke.packed, 1, LastInvoke.packed.n))
+        end)
+        if ok then
+            addLog("[RETURN] " .. ser(r1, 0) .. (r2 ~= nil and (" | " .. ser(r2, 0)) or ""))
+        else
+            addLog("[ERR] " .. tostring(r1))
+        end
+    end)
+end)
+
+-- 1. ดักฟังฝั่งเซิร์ฟเวอร์ส่งกลับมา (OnClientEvent) — ปลอดภัย 100% ไม่กระทบปุ่มในเกม
+local Conns = {}
+for _, obj in ipairs(Remotes:GetChildren()) do
+    if obj:IsA("RemoteEvent") and not IgnoreNames[obj.Name] then
+        local c = obj.OnClientEvent:Connect(function(...)
+            local pk = table.pack(...)
+            addLog(string.format("[SV->CL] %s(%s)", obj.Name, fmtPack(pk)))
+        end)
+        table.insert(Conns, c)
+    end
+end
+
+-- 2. ดักขาออกด้วย newcclosure + tail-call (ปุ่มกดติดปกติ)
+local oldNC
+if hookmetamethod and newcclosure and getnamecallmethod and checkcaller then
+    local ok = pcall(function()
+        oldNC = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
+            if not checkcaller() then
+                local m = getnamecallmethod()
+                if m == "FireServer" or m == "InvokeServer" then
+                    if typeof(self) == "Instance" and self.Parent == Remotes and not IgnoreNames[self.Name] then
+                        local pk = table.pack(...)
+                        task.defer(function()
+                            addLog(string.format("[CL->SV] %s:%s(%s)", self.Name, m, fmtPack(pk)))
+                            if m == "InvokeServer" then
+                                LastInvoke = { remote = self, packed = pk }
+                            end
+                        end)
+                    end
+                end
+            end
+            return oldNC(self, ...)
+        end))
+    end)
+    if ok and oldNC then
+        _G.__BattleCheckRestore = function()
+            pcall(hookmetamethod, game, "__namecall", oldNC)
+            for _, c in ipairs(Conns) do pcall(function() c:Disconnect() end) end
+        end
+    end
+end
