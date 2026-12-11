@@ -1,0 +1,448 @@
+-- PixelTD Mobile Hub (Turbo Speed Edition - Delta)
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local UserInputService = game:GetService("UserInputService")
+local VirtualUser = game:GetService("VirtualUser")
+
+local LocalPlayer = Players.LocalPlayer
+local Remotes = ReplicatedStorage:WaitForChild("PixelTDRemotes")
+
+local PartyOpen     = Remotes:WaitForChild("PartyOpen")
+local PartyLaunch   = Remotes:WaitForChild("PartyLaunch")
+local StartRun      = Remotes:WaitForChild("StartRun")
+local RunAction     = Remotes:WaitForChild("RunAction")
+local WaveCleared   = Remotes:WaitForChild("WaveCleared")
+local SaveRunResult = Remotes:WaitForChild("SaveRunResult")
+local RunRewards    = Remotes:FindFirstChild("RunRewards")
+
+-- ================= CONFIG =================
+local Config = {
+    Mode       = "Story",
+    MapId      = "HollowLands",
+    MapTitle   = "HOLLOW LANDS",
+    Act        = 3,
+    Difficulty = "easy",
+    UnitName   = "Magician",
+    MaxWaves   = 5,
+    Kills      = 54,
+
+    -- ค่าความเร็ว (หน่วยวินาที)
+    WaveDelay  = 0.2,  -- หน่วงต่อเวฟ (ปรับได้ต่ำสุด 0)
+    LoopDelay  = 0.3,  -- หน่วงหลังจบแต่ละรอบ (ปรับได้ต่ำสุด 0.05)
+    SkipPlace  = true, -- true = ไม่เสียเวลารอวางยูนิต
+    SkipWaves  = false,-- true = ข้าม WaveCleared ยิง SaveRunResult ตรงๆ (ลองเปิดเทสต์ได้)
+
+    AutoFarm   = false,
+    AntiAFK    = true,
+}
+
+local Difficulties = {"easy", "normal", "hard", "nightmare"}
+local DiffIndex = 1
+local UnitIdCounter = 0
+local RewardCount = 0
+local StartTime = 0
+
+-- ================= ANTI-AFK =================
+LocalPlayer.Idled:Connect(function()
+    if Config.AntiAFK then
+        pcall(function()
+            VirtualUser:CaptureController()
+            VirtualUser:ClickButton2(Vector2.new())
+        end)
+    end
+end)
+
+-- ================= GUI SETUP =================
+local uiParent
+pcall(function()
+    uiParent = gethui and gethui() or game:GetService("CoreGui")
+end)
+if not uiParent then uiParent = LocalPlayer:WaitForChild("PlayerGui") end
+
+local oldGui = uiParent:FindFirstChild("PixelTD_DeltaHub")
+if oldGui then oldGui:Destroy() end
+
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = "PixelTD_DeltaHub"
+ScreenGui.ResetOnSpawn = false
+ScreenGui.Parent = uiParent
+
+local function makeDraggable(dragHandle, targetFrame)
+    local dragging, dragInput, dragStart, startPos
+    dragHandle.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            dragStart = input.Position
+            startPos = targetFrame.Position
+            input.Changed:Connect(function()
+                if input.UserInputState == Enum.UserInputState.End then dragging = false end
+            end)
+        end
+    end)
+    dragHandle.InputChanged:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+            dragInput = input
+        end
+    end)
+    UserInputService.InputChanged:Connect(function(input)
+        if input == dragInput and dragging then
+            local delta = input.Position - dragStart
+            targetFrame.Position = UDim2.new(
+                startPos.X.Scale, startPos.X.Offset + delta.X,
+                startPos.Y.Scale, startPos.Y.Offset + delta.Y
+            )
+        end
+    end)
+end
+
+-- ปุ่มลอยเปิด/ปิด
+local ToggleBtn = Instance.new("TextButton")
+ToggleBtn.Size = UDim2.new(0, 56, 0, 56)
+ToggleBtn.Position = UDim2.new(0, 16, 0.25, 0)
+ToggleBtn.BackgroundColor3 = Color3.fromRGB(30, 34, 48)
+ToggleBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+ToggleBtn.Font = Enum.Font.GothamBold
+ToggleBtn.TextSize = 13
+ToggleBtn.Text = "PTD"
+ToggleBtn.Parent = ScreenGui
+Instance.new("UICorner", ToggleBtn).CornerRadius = UDim.new(1, 0)
+local stroke = Instance.new("UIStroke", ToggleBtn)
+stroke.Color = Color3.fromRGB(88, 220, 140)
+stroke.Thickness = 2
+makeDraggable(ToggleBtn, ToggleBtn)
+
+-- หน้าต่างหลัก
+local MainFrame = Instance.new("Frame")
+MainFrame.Size = UDim2.new(0, 300, 0, 410)
+MainFrame.Position = UDim2.new(0.5, -150, 0.5, -205)
+MainFrame.BackgroundColor3 = Color3.fromRGB(20, 22, 30)
+MainFrame.BorderSizePixel = 0
+MainFrame.Parent = ScreenGui
+Instance.new("UICorner", MainFrame).CornerRadius = UDim.new(0, 12)
+local mainStroke = Instance.new("UIStroke", MainFrame)
+mainStroke.Color = Color3.fromRGB(55, 62, 85)
+mainStroke.Thickness = 1.5
+
+local Header = Instance.new("Frame")
+Header.Size = UDim2.new(1, 0, 0, 38)
+Header.BackgroundColor3 = Color3.fromRGB(28, 32, 46)
+Header.BorderSizePixel = 0
+Header.Parent = MainFrame
+Instance.new("UICorner", Header).CornerRadius = UDim.new(0, 12)
+makeDraggable(Header, MainFrame)
+
+local Title = Instance.new("TextLabel")
+Title.Size = UDim2.new(1, -40, 1, 0)
+Title.Position = UDim2.new(0, 12, 0, 0)
+Title.BackgroundTransparency = 1
+Title.Text = "PixelTD Turbo | Delta Mobile"
+Title.TextColor3 = Color3.fromRGB(235, 240, 255)
+Title.Font = Enum.Font.GothamBold
+Title.TextSize = 14
+Title.TextXAlignment = Enum.TextXAlignment.Left
+Title.Parent = Header
+
+local CloseBtn = Instance.new("TextButton")
+CloseBtn.Size = UDim2.new(0, 30, 0, 30)
+CloseBtn.Position = UDim2.new(1, -34, 0, 4)
+CloseBtn.BackgroundTransparency = 1
+CloseBtn.Text = "✕"
+CloseBtn.TextColor3 = Color3.fromRGB(255, 110, 110)
+CloseBtn.Font = Enum.Font.GothamBold
+CloseBtn.TextSize = 16
+CloseBtn.Parent = Header
+
+ToggleBtn.MouseButton1Click:Connect(function() MainFrame.Visible = not MainFrame.Visible end)
+CloseBtn.MouseButton1Click:Connect(function() MainFrame.Visible = false end)
+
+local StatusLabel = Instance.new("TextLabel")
+StatusLabel.Size = UDim2.new(1, -20, 0, 26)
+StatusLabel.Position = UDim2.new(0, 10, 0, 42)
+StatusLabel.BackgroundColor3 = Color3.fromRGB(15, 17, 24)
+StatusLabel.TextColor3 = Color3.fromRGB(120, 235, 160)
+StatusLabel.Font = Enum.Font.GothamMedium
+StatusLabel.TextSize = 11
+StatusLabel.Text = "พร้อมใช้งาน | รางวัล: 0 (0/นาที)"
+StatusLabel.Parent = MainFrame
+Instance.new("UICorner", StatusLabel).CornerRadius = UDim.new(0, 6)
+
+local function setStatus(msg)
+    local rpm = 0
+    if StartTime > 0 and RewardCount > 0 then
+        local elapsedMin = math.max((os.clock() - StartTime) / 60, 0.05)
+        rpm = math.floor(RewardCount / elapsedMin)
+    end
+    StatusLabel.Text = string.format("%s | รางวัล: %d (%d/นาที)", msg, RewardCount, rpm)
+end
+
+local Scroll = Instance.new("ScrollingFrame")
+Scroll.Size = UDim2.new(1, -16, 1, -78)
+Scroll.Position = UDim2.new(0, 8, 0, 72)
+Scroll.BackgroundTransparency = 1
+Scroll.ScrollBarThickness = 4
+Scroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+Scroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+Scroll.Parent = MainFrame
+
+local Layout = Instance.new("UIListLayout", Scroll)
+Layout.Padding = UDim.new(0, 7)
+Layout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+
+-- Helpers สร้างปุ่ม
+local function addToggle(text, defaultState, callback)
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.new(1, -6, 0, 36)
+    btn.BackgroundColor3 = defaultState and Color3.fromRGB(40, 140, 85) or Color3.fromRGB(36, 40, 54)
+    btn.TextColor3 = Color3.fromRGB(255, 255, 255)
+    btn.Font = Enum.Font.GothamBold
+    btn.TextSize = 12
+    btn.Text = text .. (defaultState and " : ON" or " : OFF")
+    btn.Parent = Scroll
+    Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 8)
+    local state = defaultState
+    btn.MouseButton1Click:Connect(function()
+        state = not state
+        btn.BackgroundColor3 = state and Color3.fromRGB(40, 140, 85) or Color3.fromRGB(36, 40, 54)
+        btn.Text = text .. (state and " : ON" or " : OFF")
+        callback(state)
+    end)
+    return btn
+end
+
+local function addButton(text, color, callback)
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.new(1, -6, 0, 34)
+    btn.BackgroundColor3 = color or Color3.fromRGB(52, 92, 175)
+    btn.TextColor3 = Color3.fromRGB(255, 255, 255)
+    btn.Font = Enum.Font.GothamBold
+    btn.TextSize = 12
+    btn.Text = text
+    btn.Parent = Scroll
+    Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 8)
+    btn.MouseButton1Click:Connect(callback)
+    return btn
+end
+
+local function addStepper(labelText, initialVal, step, minVal, maxVal, onChanged)
+    local holder = Instance.new("Frame")
+    holder.Size = UDim2.new(1, -6, 0, 34)
+    holder.BackgroundColor3 = Color3.fromRGB(28, 31, 43)
+    holder.Parent = Scroll
+    Instance.new("UICorner", holder).CornerRadius = UDim.new(0, 8)
+
+    local val = initialVal
+    local lbl = Instance.new("TextLabel")
+    lbl.Size = UDim2.new(0.58, 0, 1, 0)
+    lbl.Position = UDim2.new(0, 8, 0, 0)
+    lbl.BackgroundTransparency = 1
+    lbl.Text = labelText .. ": " .. string.format("%.2f", val)
+    lbl.TextColor3 = Color3.fromRGB(190, 200, 220)
+    lbl.Font = Enum.Font.GothamMedium
+    lbl.TextSize = 12
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.Parent = holder
+
+    local minusBtn = Instance.new("TextButton")
+    minusBtn.Size = UDim2.new(0, 36, 0, 24)
+    minusBtn.Position = UDim2.new(1, -82, 0.5, -12)
+    minusBtn.BackgroundColor3 = Color3.fromRGB(60, 42, 48)
+    minusBtn.Text = "-"
+    minusBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+    minusBtn.Font = Enum.Font.GothamBold
+    minusBtn.TextSize = 14
+    minusBtn.Parent = holder
+    Instance.new("UICorner", minusBtn).CornerRadius = UDim.new(0, 6)
+
+    local plusBtn = Instance.new("TextButton")
+    plusBtn.Size = UDim2.new(0, 36, 0, 24)
+    plusBtn.Position = UDim2.new(1, -42, 0.5, -12)
+    plusBtn.BackgroundColor3 = Color3.fromRGB(40, 68, 55)
+    plusBtn.Text = "+"
+    plusBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+    plusBtn.Font = Enum.Font.GothamBold
+    plusBtn.TextSize = 14
+    plusBtn.Parent = holder
+    Instance.new("UICorner", plusBtn).CornerRadius = UDim.new(0, 6)
+
+    local function setVal(newVal)
+        val = math.clamp(math.floor(newVal * 100 + 0.5) / 100, minVal, maxVal)
+        lbl.Text = labelText .. ": " .. string.format("%.2f", val)
+        onChanged(val)
+    end
+
+    minusBtn.MouseButton1Click:Connect(function() setVal(val - step) end)
+    plusBtn.MouseButton1Click:Connect(function() setVal(val + step) end)
+    return setVal
+end
+
+local function addInput(labelText, defaultVal, onChanged)
+    local holder = Instance.new("Frame")
+    holder.Size = UDim2.new(1, -6, 0, 34)
+    holder.BackgroundColor3 = Color3.fromRGB(28, 31, 43)
+    holder.Parent = Scroll
+    Instance.new("UICorner", holder).CornerRadius = UDim.new(0, 8)
+
+    local lbl = Instance.new("TextLabel")
+    lbl.Size = UDim2.new(0.42, 0, 1, 0)
+    lbl.Position = UDim2.new(0, 8, 0, 0)
+    lbl.BackgroundTransparency = 1
+    lbl.Text = labelText
+    lbl.TextColor3 = Color3.fromRGB(190, 200, 220)
+    lbl.Font = Enum.Font.GothamMedium
+    lbl.TextSize = 12
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.Parent = holder
+
+    local box = Instance.new("TextBox")
+    box.Size = UDim2.new(0.54, -8, 0, 24)
+    box.Position = UDim2.new(0.45, 0, 0.5, -12)
+    box.BackgroundColor3 = Color3.fromRGB(18, 20, 28)
+    box.TextColor3 = Color3.fromRGB(255, 255, 255)
+    box.Font = Enum.Font.Gotham
+    box.TextSize = 12
+    box.Text = tostring(defaultVal)
+    box.ClearTextOnFocus = false
+    box.Parent = holder
+    Instance.new("UICorner", box).CornerRadius = UDim.new(0, 6)
+    box.FocusLost:Connect(function() onChanged(box.Text) end)
+end
+
+-- นับรางวัลที่เด้งเข้าจริงจากเซิร์ฟเวอร์
+if RunRewards and RunRewards:IsA("RemoteEvent") then
+    RunRewards.OnClientEvent:Connect(function()
+        RewardCount += 1
+        setStatus("รับรางวัลแล้ว")
+    end)
+end
+
+-- ================= ปุ่มหลัก =================
+addToggle("Auto Farm Turbo", false, function(on)
+    Config.AutoFarm = on
+    if on then
+        StartTime = os.clock()
+        RewardCount = 0
+        task.spawn(function()
+            while Config.AutoFarm do
+                -- 1. เริ่มรอบ
+                pcall(function()
+                    StartRun:FireServer(Config.Mode, Config.MapId, Config.Act, 1, Config.Difficulty, nil)
+                end)
+
+                -- 2. วางยูนิต (ข้ามได้ถ้าเปิด SkipPlace)
+                if not Config.SkipPlace then
+                    UnitIdCounter += 1
+                    pcall(function()
+                        RunAction:FireServer("place", UnitIdCounter, Config.UnitName, 113, 143)
+                    end)
+                end
+
+                -- 3. ผ่านเวฟ (ข้ามได้ถ้าเปิด SkipWaves)
+                if not Config.SkipWaves then
+                    for wave = 1, Config.MaxWaves do
+                        if not Config.AutoFarm then break end
+                        if Config.WaveDelay > 0 then
+                            task.wait(Config.WaveDelay)
+                        end
+                        pcall(function()
+                            WaveCleared:FireServer(wave)
+                        end)
+                    end
+                end
+
+                if not Config.AutoFarm then break end
+
+                -- 4. ส่งผลชนะรับรางวัล
+                local unitStats = {}
+                unitStats[Config.UnitName] = Config.Kills
+                pcall(function()
+                    SaveRunResult:FireServer(
+                        Config.Mode, Config.MapId, Config.Act, Config.Difficulty,
+                        true, Config.MaxWaves, Config.Kills, nil, unitStats, nil
+                    )
+                end)
+                setStatus("ส่งผลชนะแล้ว")
+
+                -- รอก่อนขึ้นรอบใหม่ (กันเด้งหลุด / กันเซิร์ฟเวอร์บล็อกสแปม)
+                task.wait(math.max(Config.LoopDelay, 0.05))
+            end
+            setStatus("หยุดฟาร์มแล้ว")
+        end)
+    end
+end)
+
+-- แถบปุ่มเลือกความเร็วสำเร็จรูป 3 ระดับ
+local setWaveDelayUI, setLoopDelayUI
+
+local presetHolder = Instance.new("Frame")
+presetHolder.Size = UDim2.new(1, -6, 0, 32)
+presetHolder.BackgroundTransparency = 1
+presetHolder.Parent = Scroll
+
+local pLayout = Instance.new("UIListLayout", presetHolder)
+pLayout.FillDirection = Enum.FillDirection.Horizontal
+pLayout.Padding = UDim.new(0, 6)
+pLayout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+
+local function makePreset(txt, col, wDelay, lDelay)
+    local b = Instance.new("TextButton")
+    b.Size = UDim2.new(0.32, 0, 1, 0)
+    b.BackgroundColor3 = col
+    b.TextColor3 = Color3.fromRGB(255, 255, 255)
+    b.Font = Enum.Font.GothamBold
+    b.TextSize = 11
+    b.Text = txt
+    b.Parent = presetHolder
+    Instance.new("UICorner", b).CornerRadius = UDim.new(0, 7)
+    b.MouseButton1Click:Connect(function()
+        if setWaveDelayUI then setWaveDelayUI(wDelay) end
+        if setLoopDelayUI then setLoopDelayUI(lDelay) end
+        setStatus("ตั้งค่าโหมด: " .. txt)
+    end)
+end
+
+makePreset("ไว (0.2s)",     Color3.fromRGB(45, 115, 185), 0.2, 0.3)
+makePreset("ไวมาก (0.05s)", Color3.fromRGB(185, 115, 35), 0.05, 0.15)
+makePreset("สุดขีด (0s)",   Color3.fromRGB(185, 45, 55),  0.0, 0.1)
+
+setWaveDelayUI = addStepper("Delay เวฟ (วิ)", Config.WaveDelay, 0.05, 0, 5, function(v)
+    Config.WaveDelay = v
+end)
+
+setLoopDelayUI = addStepper("Delay จบรอบ (วิ)", Config.LoopDelay, 0.05, 0.05, 5, function(v)
+    Config.LoopDelay = v
+end)
+
+addToggle("ข้ามวางยูนิต (ไวขึ้น)", Config.SkipPlace, function(on)
+    Config.SkipPlace = on
+end)
+
+addToggle("ข้ามยิงเวฟ (ยิงชนะตรงๆ)", Config.SkipWaves, function(on)
+    Config.SkipWaves = on
+end)
+
+addButton("เข้าด่านทันที (จาก Lobby)", Color3.fromRGB(52, 105, 195), function()
+    pcall(function() PartyOpen:FireServer(Config.Mode, Config.MapId, Config.MapTitle, Config.Act, Config.Difficulty, nil) end)
+    task.wait(0.6)
+    pcall(function() PartyLaunch:FireServer() end)
+    task.wait(0.3)
+    pcall(function() StartRun:FireServer(Config.Mode, Config.MapId, Config.Act, 1, Config.Difficulty, nil) end)
+    setStatus("เข้าด่านแล้ว")
+end)
+
+local diffBtn
+diffBtn = addButton("ความยาก: " .. Config.Difficulty, Color3.fromRGB(70, 58, 120), function()
+    DiffIndex = (DiffIndex % #Difficulties) + 1
+    Config.Difficulty = Difficulties[DiffIndex]
+    diffBtn.Text = "ความยาก: " .. Config.Difficulty
+end)
+
+addInput("Map ID", Config.MapId, function(txt)
+    if txt ~= "" then
+        Config.MapId = txt
+        Config.MapTitle = string.upper(txt)
+    end
+end)
+
+addStepper("Act (ด่าน)", Config.Act, 1, 1, 10, function(v) Config.Act = math.floor(v) end)
+addStepper("จำนวนเวฟ", Config.MaxWaves, 1, 1, 50, function(v) Config.MaxWaves = math.floor(v) end)
+addToggle("Anti-AFK", true, function(on) Config.AntiAFK = on end)
