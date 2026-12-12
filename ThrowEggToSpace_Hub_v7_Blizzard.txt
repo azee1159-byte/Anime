@@ -1,0 +1,1858 @@
+-- Throw Egg To Space Hub v7 — Blizzard Edition (โยนไข่สู่อวกาศ | PlaceId: 128516664027669)
+-- Features:
+--   * Auto Blizzard Event Manager: อีเว้น BLIZZARD มา -> โยนไข่อัตโนมัติ | อีเว้นหมด -> กลับไปฝึกอัตโนมัติ
+--   * Auto x2 ฝึก (ตอนฝึก) & Auto x2 โชค (ตอนโยน) + ระบบกดจับ Remote ปุ่ม x2 แยกกันได้
+--   * เดินได้ตอนฝึก (ไม่หลุดฝึก) + กันเกมสั่งออกฝึกเอง + Auto เก็บทั้งหมด + Anti-AFK
+--   * Modern Sleek UI (Animated Pill Switches, Live Dashboard, Mobile-Friendly for Delta)
+
+local Players           = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService        = game:GetService("RunService")
+local TweenService      = game:GetService("TweenService")
+local UserInputService  = game:GetService("UserInputService")
+local VirtualUser       = game:GetService("VirtualUser")
+local Lighting          = game:GetService("Lighting")
+
+local LocalPlayer = Players.LocalPlayer
+
+-- ================= CLEANUP OLD INSTANCE =================
+_G.__EggSpace_RunId = (_G.__EggSpace_RunId or 0) + 1
+local MY_RUN_ID = _G.__EggSpace_RunId
+
+_G.__EggSpace_SpyCb = nil
+_G.__EggSpace_SpyCbV3 = nil
+_G.__EggSpace_SpyCbV4 = nil
+_G.__EggSpace_ShouldBlockUnbenchV3 = nil
+_G.__EggSpace_ShouldBlockUnbenchV4 = nil
+_G.__EggSpace_ShouldBlockUnbenchV5 = nil
+_G.__EggSpace_ShouldBlockUnbenchV6 = nil
+_G.__EggSpace_LearnCbV6 = nil
+
+if _G.__EggSpace_Conns then
+    for _, c in ipairs(_G.__EggSpace_Conns) do
+        pcall(function() c:Disconnect() end)
+    end
+end
+_G.__EggSpace_Conns = {}
+
+local function trackConn(conn)
+    if conn then table.insert(_G.__EggSpace_Conns, conn) end
+    return conn
+end
+
+-- ================= REMOTE REFS =================
+local RemotesFolder = nil
+local ActRE         = nil
+local FxRE          = nil
+local DataRE        = nil
+local NoteRE        = nil
+
+-- ================= STATE =================
+local State = {
+    -- โหมดหลัก
+    AutoBlizzard     = false, -- อีเว้นมา -> โยน | อีเว้นหมด -> ฝึก
+    ManualMode       = "NONE",-- "NONE" | "THROW" | "BENCH"
+    CurrentPhase     = "IDLE",-- "IDLE" | "THROW" | "BENCH"
+
+    -- ระบบ x2 อัตโนมัติ
+    AutoTrainX2      = true,  -- กด x2 ฝึกอัตโนมัติตอนกำลังฝึก
+    AutoLuckX2       = true,  -- กด x2 โชคอัตโนมัติตอนกำลังโยน + lucky=true
+
+    -- การเดิน & เก็บของ
+    WalkWhileBench   = true,
+    BlockAutoUnbench = true,
+    AutoCollect      = false,
+    AntiAFK          = true,
+    WalkSpeed        = 16,
+    CollectDelay     = 0.35,
+
+    -- การตรวจจับอีเว้น BLIZZARD
+    BlizzardDetected = false,
+    BlizzardSource   = "ยังไม่พบอีเว้น",
+    RemoteBlizzard   = nil,   -- true / false จาก NoteRE หรือ DataRE
+    RemoteBlizzTime  = 0,
+    UseClockSync     = false, -- สำรอง: ใช้เวลานาฬิกาทุก 30 นาที
+    ClockDurationMin = 5,     -- ระยะเวลาอีเว้น (นาที)
+    ClockOffsetMin   = 0,     -- ชดเชยนาที (0 = เกิดทุก :00 และ :30)
+
+    -- ตั้งค่าการโยนไข่
+    SendStart        = true,
+    UseCharCF        = true,
+    ThrowDelay       = 0.50,
+    StartGap         = 0.15,
+    ThrowT           = 1.06,
+    ThrowFrame       = 0.037566276257922505,
+    ForceOC          = false,
+    ForceLucky       = true,
+
+    -- โหมดจับคำสั่งปุ่ม x2 ("NONE" | "TRAIN" | "LUCK")
+    LearnTarget      = "NONE",
+    TrainX2Label     = "ใช้สแกน UI อัตโนมัติ",
+    LuckX2Label      = "ใช้สแกน UI + lucky=true",
+
+    -- สถิติจริง
+    SentThrows       = 0,
+    RealHatches      = 0,
+    BenchTicks       = 0,
+    X2Clicks         = 0,
+    CollectCount     = 0,
+    LastNote         = "รอข้อมูลจากเซิร์ฟเวอร์",
+    LastData         = "-",
+    LastPowerText    = "-",
+}
+
+local FALLBACK_CF = CFrame.new(3.4, 3.0, -39.3)
+local PrevNumericStats = {}
+local LearnedRemotes = {
+    TRAIN = nil, -- { remote, method, args }
+    LUCK  = nil, -- { remote, method, args }
+}
+local CapturedLogs = {}
+local ServerBenchSent = false
+
+-- ================= HELPERS =================
+local CachedControls = nil
+local function getControls()
+    if CachedControls then return CachedControls end
+    pcall(function()
+        local ps = LocalPlayer:FindFirstChildOfClass("PlayerScripts")
+        local pm = ps and ps:FindFirstChild("PlayerModule")
+        if pm then
+            local mod = require(pm)
+            if mod and mod.GetControls then
+                CachedControls = mod:GetControls()
+            end
+        end
+    end)
+    return CachedControls
+end
+
+local function serShort(v, depth)
+    depth = depth or 0
+    local t = typeof(v)
+    if t == "string" then
+        return #v > 42 and (v:sub(1, 42) .. "...") or v
+    elseif t == "number" then
+        if v == math.floor(v) then return tostring(v) end
+        return string.format("%.2f", v)
+    elseif t == "boolean" or t == "nil" then
+        return tostring(v)
+    elseif t == "Instance" then
+        return v.Name
+    elseif t == "CFrame" then
+        return string.format("CF(%.1f,%.1f,%.1f)", v.X, v.Y, v.Z)
+    elseif t == "Vector3" then
+        return string.format("V3(%.1f,%.1f,%.1f)", v.X, v.Y, v.Z)
+    elseif t == "table" then
+        if depth >= 1 then return "{...}" end
+        local parts, c = {}, 0
+        for k, val in pairs(v) do
+            c = c + 1
+            if c > 5 then table.insert(parts, "..."); break end
+            table.insert(parts, tostring(k) .. "=" .. serShort(val, depth + 1))
+        end
+        return "{" .. table.concat(parts, ", ") .. "}"
+    end
+    return tostring(v)
+end
+
+local function getThrowCFrame()
+    if State.UseCharCF then
+        local char = LocalPlayer.Character
+        local hrp = char and char:FindFirstChild("HumanoidRootPart")
+        if hrp and hrp:IsA("BasePart") then
+            return hrp.CFrame
+        end
+    end
+    return FALLBACK_CF
+end
+
+local function tweenObj(obj, props, dur)
+    pcall(function()
+        TweenService:Create(obj, TweenInfo.new(dur or 0.18, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), props):Play()
+    end)
+end
+
+-- ปลดล็อกเดินฝั่ง Client เท่านั้น (ไม่ส่ง bench=false)
+local lastCtrlEnable = 0
+local function freeMovementClientOnly(forceCtrl)
+    pcall(function()
+        local char = LocalPlayer.Character
+        if not char then return end
+
+        local hrp = char:FindFirstChild("HumanoidRootPart")
+        if hrp and hrp:IsA("BasePart") then
+            if hrp.Anchored then hrp.Anchored = false end
+            for _, obj in ipairs(hrp:GetChildren()) do
+                if obj:IsA("BodyPosition") or obj:IsA("BodyGyro") or obj:IsA("AlignPosition") then
+                    obj:Destroy()
+                elseif obj:IsA("Weld") or obj:IsA("WeldConstraint") then
+                    local p0, p1 = obj.Part0, obj.Part1
+                    local ext0 = p0 and not p0:IsDescendantOf(char)
+                    local ext1 = p1 and not p1:IsDescendantOf(char)
+                    if obj.Name == "SeatWeld" or ext0 or ext1 then
+                        obj:Destroy()
+                    end
+                end
+            end
+        end
+
+        for _, part in ipairs(char:GetChildren()) do
+            if part:IsA("BasePart") and part.Anchored then
+                part.Anchored = false
+            end
+        end
+
+        local hum = char:FindFirstChildOfClass("Humanoid")
+        if hum then
+            if hum.PlatformStand then hum.PlatformStand = false end
+            if hum.Sit then hum.Sit = false end
+            local targetWS = State.WalkSpeed
+            if hum.WalkSpeed < targetWS or (targetWS > 16 and hum.WalkSpeed ~= targetWS) then
+                hum.WalkSpeed = targetWS
+            end
+            if hum.UseJumpPower then
+                if hum.JumpPower < 50 then hum.JumpPower = 50 end
+            else
+                if hum.JumpHeight < 7.2 then hum.JumpHeight = 7.2 end
+            end
+        end
+
+        local now = os.clock()
+        if forceCtrl or (now - lastCtrlEnable >= 0.6) then
+            lastCtrlEnable = now
+            local ctrl = getControls()
+            if ctrl and ctrl.Enable then
+                pcall(function() ctrl:Enable() end)
+            end
+        end
+
+        if forceCtrl then
+            local cam = workspace.CurrentCamera
+            if cam and cam.CameraType == Enum.CameraType.Scriptable and hum then
+                cam.CameraType = Enum.CameraType.Custom
+                cam.CameraSubject = hum
+            end
+        end
+    end)
+end
+
+trackConn(RunService.Heartbeat:Connect(function()
+    if _G.__EggSpace_RunId ~= MY_RUN_ID then return end
+    if State.WalkWhileBench then
+        freeMovementClientOnly(false)
+    end
+end))
+
+-- ================= ANTI-AFK =================
+trackConn(LocalPlayer.Idled:Connect(function()
+    if State.AntiAFK then
+        pcall(function()
+            VirtualUser:CaptureController()
+            VirtualUser:ClickButton2(Vector2.new())
+        end)
+    end
+end))
+
+-- ================= BLIZZARD EVENT DETECTOR =================
+local function isClockInBlizzardWindow()
+    local nowSec = os.time()
+    local shifted = nowSec - (State.ClockOffsetMin * 60)
+    local cycleSec = 30 * 60 -- ทุก 30 นาที
+    local posInCycle = shifted % cycleSec
+    local durSec = math.clamp(State.ClockDurationMin, 1, 25) * 60
+    local isActive = posInCycle < durSec
+    local remainSec = isActive and (durSec - posInCycle) or (cycleSec - posInCycle)
+    local mm = math.floor(remainSec / 60)
+    local ss = math.floor(remainSec % 60)
+    return isActive, string.format("%02d:%02d", mm, ss)
+end
+
+local function checkContainerForBlizzard(inst)
+    if not inst then return false, nil end
+    -- เช็ก Attributes
+    local okA, attrs = pcall(function() return inst:GetAttributes() end)
+    if okA and type(attrs) == "table" then
+        for k, v in pairs(attrs) do
+            local lk = string.lower(tostring(k))
+            if lk:find("blizz") or lk:find("snow") then
+                if v == true then return true, "Attr:" .. tostring(k) end
+                if type(v) == "number" and v > 0 then return true, "Attr:" .. tostring(k) .. "=" .. tostring(v) end
+            end
+            if type(v) == "string" then
+                local lv = string.lower(v)
+                if lv:find("blizz") or lv:find("พายุหิมะ") then
+                    return true, "Attr:" .. tostring(k) .. "=" .. v
+                end
+            end
+        end
+    end
+    -- เช็ก ValueBase ลูกตรงๆ
+    for _, ch in ipairs(inst:GetChildren()) do
+        local ln = string.lower(ch.Name)
+        if ch:IsA("BoolValue") and (ln:find("blizz") or ln:find("snow")) and ch.Value == true then
+            return true, "Val:" .. ch.Name
+        elseif ch:IsA("StringValue") then
+            local lv = string.lower(ch.Value)
+            if lv:find("blizz") or lv:find("พายุหิมะ") then
+                return true, "Val:" .. ch.Name .. "=" .. ch.Value
+            end
+        elseif ch:IsA("NumberValue") or ch:IsA("IntValue") then
+            if ln:find("blizz") and ch.Value > 0 then
+                return true, "Val:" .. ch.Name .. "=" .. tostring(ch.Value)
+            end
+        end
+    end
+    return false, nil
+end
+
+local function isGuiVisible(obj)
+    local cur = obj
+    while cur and cur ~= game do
+        if cur:IsA("ScreenGui") then
+            if cur.Name == "EggSpaceHub_Delta" then return false end
+            return cur.Enabled
+        elseif cur:IsA("GuiObject") then
+            if not cur.Visible then return false end
+        end
+        cur = cur.Parent
+    end
+    return false
+end
+
+local function checkGuiForBlizzard()
+    local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+    if not pg then return false, nil end
+
+    local countdownHint = nil
+    for _, d in ipairs(pg:GetDescendants()) do
+        if (d:IsA("TextLabel") or d:IsA("TextButton")) and d.Text ~= "" and isGuiVisible(d) then
+            local raw = d.Text
+            local low = string.lower(raw)
+            if low:find("blizz") or low:find("พายุหิมะ") then
+                -- แยกแยะระหว่างข้อความ "นับถอยหลังรออีเว้น" กับ "อีเว้นกำลังทำงานอยู่"
+                local isUpcoming = low:find("next") or low:find("starts in") or low:find("coming")
+                    or low:find("soon") or low:find("ถัดไป") or low:find("อีก ") or low:find("จะมา")
+                    or low:find("every 30") or low:find("ทุก")
+                local isActiveCue = low:find("active") or low:find("live") or low:find("ends in")
+                    or low:find("left") or low:find("remaining") or low:find("now")
+                    or low:find("กำลัง") or low:find("เหลือ") or low:find("x2") or low:find("x3")
+                    or low:find("event!") or low:find("started") or low:find("เริ่ม")
+
+                if isActiveCue and not isUpcoming then
+                    return true, "UI: " .. serShort(raw)
+                elseif not isUpcoming then
+                    -- ถ้าขึ้นแค่คำว่า "BLIZZARD" หรือ "BLIZZARD 04:12" โดยไม่มีคำว่า next/ถัดไป
+                    if #raw <= 36 then
+                        return true, "UI: " .. serShort(raw)
+                    end
+                else
+                    countdownHint = "รออีเว้น (" .. serShort(raw) .. ")"
+                end
+            end
+        end
+    end
+    return false, countdownHint
+end
+
+local function checkWorldForBlizzard()
+    -- เช็กเอฟเฟกต์พายุหิมะใน Workspace / Lighting
+    for _, container in ipairs({ workspace, Lighting, workspace.CurrentCamera }) do
+        if container then
+            for _, ch in ipairs(container:GetChildren()) do
+                local ln = string.lower(ch.Name)
+                if ln:find("blizz") then
+                    if ch:IsA("ParticleEmitter") then
+                        if ch.Enabled then return true, "FX:" .. ch.Name end
+                    elseif ch:IsA("Sound") then
+                        if ch.IsPlaying then return true, "SFX:" .. ch.Name end
+                    else
+                        return true, "World:" .. ch.Name
+                    end
+                end
+            end
+        end
+    end
+    return false, nil
+end
+
+local function evaluateBlizzardStatus()
+    -- 1) เช็กจาก Remote ล่าสุด (ภายใน 10 นาที)
+    if State.RemoteBlizzard == true and (os.clock() - State.RemoteBlizzTime) < 600 then
+        State.BlizzardDetected = true
+        State.BlizzardSource = "จับจากเซิร์ฟเวอร์ (Active)"
+        return true
+    end
+
+    -- 2) เช็กจาก ReplicatedStorage / Workspace Attributes & Values
+    local ok1, src1 = checkContainerForBlizzard(ReplicatedStorage)
+    if ok1 then
+        State.BlizzardDetected = true
+        State.BlizzardSource = src1
+        return true
+    end
+    local ok2, src2 = checkContainerForBlizzard(workspace)
+    if ok2 then
+        State.BlizzardDetected = true
+        State.BlizzardSource = src2
+        return true
+    end
+
+    -- 3) เช็กจากข้อความ UI บนหน้าจอ
+    local ok3, src3 = checkGuiForBlizzard()
+    if ok3 then
+        State.BlizzardDetected = true
+        State.BlizzardSource = src3
+        return true
+    end
+
+    -- 4) เช็กจากเอฟเฟกต์ในแมพ
+    local ok4, src4 = checkWorldForBlizzard()
+    if ok4 then
+        State.BlizzardDetected = true
+        State.BlizzardSource = src4
+        return true
+    end
+
+    -- 5) สำรอง: ซิงก์ตามนาฬิกาทุก 30 นาที (ถ้าเปิดไว้)
+    local clkAct, clkRemain = isClockInBlizzardWindow()
+    if State.UseClockSync and clkAct then
+        State.BlizzardDetected = true
+        State.BlizzardSource = "นาฬิกาทุก 30 นาที (เหลือ " .. clkRemain .. ")"
+        return true
+    end
+
+    State.BlizzardDetected = false
+    if src3 then
+        State.BlizzardSource = src3
+    elseif State.UseClockSync then
+        State.BlizzardSource = "รอบถัดไปในอีก " .. clkRemain
+    else
+        State.BlizzardSource = "ยังไม่พบอีเว้น BLIZZARD"
+    end
+    return false
+end
+
+-- ================= AUTO x2 ฝึก & AUTO x2 โชค (UI + REMOTE) =================
+local function collectButtonText(btn)
+    local parts = { btn.Name }
+    if btn:IsA("TextButton") and btn.Text ~= "" then
+        table.insert(parts, btn.Text)
+    end
+    for _, d in ipairs(btn:GetDescendants()) do
+        if d:IsA("TextLabel") and d.Text ~= "" then
+            table.insert(parts, d.Text)
+        end
+    end
+    return string.lower(table.concat(parts, " "))
+end
+
+local function isShopOrUnsafeButton(btn, lowerText)
+    local cur = btn
+    while cur and cur ~= game do
+        local n = string.lower(cur.Name)
+        if n:find("shop") or n:find("store") or n:find("pass") or n:find("robux")
+            or n:find("pack") or n:find("bundle") or n:find("setting") or n:find("menu")
+            or n:find("gift") or n:find("vip") or n:find("product") or n:find("upgrade")
+            or n:find("teleport") or n:find("index") or n:find("rebirth") or n:find("trade")
+            or n:find("inventory") or n:find("quest") or n:find("daily") or n:find("code") then
+            return true
+        end
+        cur = cur.Parent
+    end
+    if lowerText:find("robux") or lowerText:find("r%$") or lowerText:find("shop")
+        or lowerText:find("store") or lowerText:find("gamepass") or lowerText:find("buy")
+        or lowerText:find("ซื้อ") or lowerText:find("ร้าน") or lowerText:find("ถาวร")
+        or lowerText:find("vip") or lowerText:find("gift") or lowerText:find("teleport")
+        or lowerText:find("rebirth") or lowerText:find("trade") then
+        return true
+    end
+    return false
+end
+
+local function fireGuiButton(btn)
+    local fired = false
+    pcall(function()
+        if firesignal then
+            firesignal(btn.Activated)
+            firesignal(btn.MouseButton1Click)
+            fired = true
+        end
+    end)
+    if not fired then
+        pcall(function()
+            if getconnections then
+                for _, conn in ipairs(getconnections(btn.Activated)) do
+                    pcall(function() conn:Fire() end)
+                    fired = true
+                end
+                for _, conn in ipairs(getconnections(btn.MouseButton1Click)) do
+                    pcall(function() conn:Fire() end)
+                    fired = true
+                end
+            end
+        end)
+    end
+    return fired
+end
+
+local function fireLearnedX2(kind)
+    local item = LearnedRemotes[kind]
+    if not item or not item.remote then return false end
+    local ok = pcall(function()
+        local r = item.remote
+        local a = item.args
+        if item.method == "InvokeServer" then
+            r:InvokeServer(table.unpack(a, 1, a.n or #a))
+        else
+            r:FireServer(table.unpack(a, 1, a.n or #a))
+        end
+    end)
+    if ok then
+        State.X2Clicks = State.X2Clicks + 1
+    end
+    return ok
+end
+
+local lastBtnClick = {}
+local function scanAndClickX2(modeKind)
+    -- modeKind: "TRAIN" หรือ "LUCK"
+    local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+    if not pg then return end
+    local now = os.clock()
+
+    for _, d in ipairs(pg:GetDescendants()) do
+        if (d:IsA("TextButton") or d:IsA("ImageButton")) and isGuiVisible(d) then
+            local txt = collectButtonText(d)
+            if not isShopOrUnsafeButton(d, txt) then
+                local matched = false
+                local hasMult = (txt:find("2x") or txt:find("x2") or txt:find("3x") or txt:find("x3")
+                    or txt:find("คูณ") or txt:find("double") or txt:find("boost") or txt:find("bonus")) ~= nil
+                if modeKind == "LUCK" then
+                    matched = hasMult or txt:find("luck") ~= nil or txt:find("โชค") ~= nil
+                elseif modeKind == "TRAIN" then
+                    matched = hasMult
+                end
+                if matched then
+                    local last = lastBtnClick[d] or 0
+                    if now - last >= 0.25 then
+                        lastBtnClick[d] = now
+                        if fireGuiButton(d) then
+                            State.X2Clicks = State.X2Clicks + 1
+                        end
+                    end
+                end
+            end
+        end
+    end
+end
+
+-- ================= MODERN SLEEK UI (BLIZZARD EDITION) =================
+local function safeParentGui(gui)
+    local targets = {}
+    pcall(function()
+        if gethui then
+            local h = gethui()
+            if h then table.insert(targets, h) end
+        end
+    end)
+    pcall(function()
+        local cg = game:GetService("CoreGui")
+        if cg then table.insert(targets, cg) end
+    end)
+    pcall(function()
+        local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui") or LocalPlayer:WaitForChild("PlayerGui", 5)
+        if pg then table.insert(targets, pg) end
+    end)
+
+    for _, parent in ipairs(targets) do
+        pcall(function()
+            local old = parent:FindFirstChild("EggSpaceHub_Delta")
+            if old then old:Destroy() end
+        end)
+    end
+
+    for _, parent in ipairs(targets) do
+        local ok = pcall(function() gui.Parent = parent end)
+        if ok and gui.Parent == parent then return true end
+    end
+    return false
+end
+
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = "EggSpaceHub_Delta"
+ScreenGui.ResetOnSpawn = false
+ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+ScreenGui.DisplayOrder = 9999
+ScreenGui.IgnoreGuiInset = false
+safeParentGui(ScreenGui)
+
+local Theme = {
+    Bg          = Color3.fromRGB(13, 17, 27),
+    Surface     = Color3.fromRGB(20, 26, 40),
+    SurfaceAlt  = Color3.fromRGB(26, 34, 52),
+    HeaderBg    = Color3.fromRGB(17, 23, 36),
+    Stroke      = Color3.fromRGB(48, 62, 90),
+    Text        = Color3.fromRGB(242, 246, 255),
+    SubText     = Color3.fromRGB(142, 158, 188),
+    Ice         = Color3.fromRGB(56, 189, 248),  -- Blizzard Cyan
+    IceDark     = Color3.fromRGB(18, 52, 74),
+    Accent      = Color3.fromRGB(59, 130, 246),
+    Green       = Color3.fromRGB(16, 185, 129),
+    Purple      = Color3.fromRGB(139, 92, 246),
+    PurpleDark  = Color3.fromRGB(44, 30, 74),
+    Gold        = Color3.fromRGB(245, 158, 11),
+    Rose        = Color3.fromRGB(244, 63, 94),
+    SwitchOff   = Color3.fromRGB(51, 65, 85),
+}
+
+local function addCorner(p, r)
+    local c = Instance.new("UICorner")
+    c.CornerRadius = UDim.new(0, r or 10)
+    c.Parent = p
+    return c
+end
+
+local function addStroke(p, col, th, trans)
+    local s = Instance.new("UIStroke")
+    s.Color = col or Theme.Stroke
+    s.Thickness = th or 1
+    s.Transparency = trans or 0
+    s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+    s.Parent = p
+    return s
+end
+
+local function addPad(p, top, bottom, left, right)
+    local pad = Instance.new("UIPadding")
+    pad.PaddingTop = UDim.new(0, top or 0)
+    pad.PaddingBottom = UDim.new(0, bottom or 0)
+    pad.PaddingLeft = UDim.new(0, left or 0)
+    pad.PaddingRight = UDim.new(0, right or 0)
+    pad.Parent = p
+    return pad
+end
+
+local function makeDraggable(handle, target)
+    local dragging, dragInput, dragStart, startPos
+    handle.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            dragStart = input.Position
+            startPos = target.Position
+            input.Changed:Connect(function()
+                if input.UserInputState == Enum.UserInputState.End then dragging = false end
+            end)
+        end
+    end)
+    handle.InputChanged:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+            dragInput = input
+        end
+    end)
+    trackConn(UserInputService.InputChanged:Connect(function(input)
+        if input == dragInput and dragging then
+            local d = input.Position - dragStart
+            target.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+        end
+    end))
+end
+
+-- ปุ่มลอยเปิด/ปิดเมนู (ทรงแคปซูลสวยๆ มีจุดไฟสถานะ)
+local FloatBtn = Instance.new("TextButton")
+FloatBtn.Size = UDim2.new(0, 76, 0, 36)
+FloatBtn.Position = UDim2.new(0, 14, 0.22, 0)
+FloatBtn.BackgroundColor3 = Theme.Surface
+FloatBtn.Text = ""
+FloatBtn.AutoButtonColor = false
+FloatBtn.Parent = ScreenGui
+addCorner(FloatBtn, 18)
+local FloatStroke = addStroke(FloatBtn, Theme.Ice, 1.5, 0.15)
+makeDraggable(FloatBtn, FloatBtn)
+
+local FloatDot = Instance.new("Frame")
+FloatDot.Size = UDim2.new(0, 9, 0, 9)
+FloatDot.Position = UDim2.new(0, 12, 0.5, -4)
+FloatDot.BackgroundColor3 = Theme.SubText
+FloatDot.BorderSizePixel = 0
+FloatDot.Parent = FloatBtn
+addCorner(FloatDot, 5)
+
+local FloatTxt = Instance.new("TextLabel")
+FloatTxt.Size = UDim2.new(1, -26, 1, 0)
+FloatTxt.Position = UDim2.new(0, 24, 0, 0)
+FloatTxt.BackgroundTransparency = 1
+FloatTxt.Text = "EGG"
+FloatTxt.TextColor3 = Theme.Text
+FloatTxt.Font = Enum.Font.GothamBold
+FloatTxt.TextSize = 12
+FloatTxt.TextXAlignment = Enum.TextXAlignment.Left
+FloatTxt.Parent = FloatBtn
+
+-- หน้าต่างหลัก
+local Main = Instance.new("Frame")
+Main.Size = UDim2.new(0, 364, 0, 386)
+Main.Position = UDim2.new(0.5, -182, 0.5, -193)
+Main.BackgroundColor3 = Theme.Bg
+Main.BorderSizePixel = 0
+Main.ClipsDescendants = true
+Main.Visible = true
+Main.Parent = ScreenGui
+addCorner(Main, 14)
+addStroke(Main, Theme.Stroke, 1.2, 0.2)
+
+-- Header + แถบไล่สีด้านบนสุด
+local TopGlow = Instance.new("Frame")
+TopGlow.Size = UDim2.new(1, 0, 0, 2)
+TopGlow.BackgroundColor3 = Theme.Ice
+TopGlow.BorderSizePixel = 0
+TopGlow.Parent = Main
+local GlowGrad = Instance.new("UIGradient", TopGlow)
+GlowGrad.Color = ColorSequence.new({
+    ColorSequenceKeypoint.new(0, Theme.Ice),
+    ColorSequenceKeypoint.new(0.5, Theme.Purple),
+    ColorSequenceKeypoint.new(1, Theme.Ice),
+})
+
+local Header = Instance.new("Frame")
+Header.Size = UDim2.new(1, 0, 0, 40)
+Header.Position = UDim2.new(0, 0, 0, 2)
+Header.BackgroundColor3 = Theme.HeaderBg
+Header.BorderSizePixel = 0
+Header.Parent = Main
+makeDraggable(Header, Main)
+
+local BrandBadge = Instance.new("Frame")
+BrandBadge.Size = UDim2.new(0, 24, 0, 24)
+BrandBadge.Position = UDim2.new(0, 12, 0.5, -12)
+BrandBadge.BackgroundColor3 = Theme.IceDark
+BrandBadge.Parent = Header
+addCorner(BrandBadge, 7)
+addStroke(BrandBadge, Theme.Ice, 1, 0.35)
+
+local BrandIcon = Instance.new("TextLabel")
+BrandIcon.Size = UDim2.new(1, 0, 1, 0)
+BrandIcon.BackgroundTransparency = 1
+BrandIcon.Text = "E"
+BrandIcon.TextColor3 = Theme.Ice
+BrandIcon.Font = Enum.Font.GothamBold
+BrandIcon.TextSize = 13
+BrandIcon.Parent = BrandBadge
+
+local HeaderTitle = Instance.new("TextLabel")
+HeaderTitle.Size = UDim2.new(1, -92, 0, 18)
+HeaderTitle.Position = UDim2.new(0, 44, 0, 5)
+HeaderTitle.BackgroundTransparency = 1
+HeaderTitle.Text = "โยนไข่สู่อวกาศ Hub"
+HeaderTitle.TextColor3 = Theme.Text
+HeaderTitle.Font = Enum.Font.GothamBold
+HeaderTitle.TextSize = 13
+HeaderTitle.TextXAlignment = Enum.TextXAlignment.Left
+HeaderTitle.Parent = Header
+
+local HeaderSub = Instance.new("TextLabel")
+HeaderSub.Size = UDim2.new(1, -92, 0, 13)
+HeaderSub.Position = UDim2.new(0, 44, 0, 22)
+HeaderSub.BackgroundTransparency = 1
+HeaderSub.Text = "v7 Blizzard Edition • Delta Mobile"
+HeaderSub.TextColor3 = Theme.SubText
+HeaderSub.Font = Enum.Font.GothamMedium
+HeaderSub.TextSize = 10
+HeaderSub.TextXAlignment = Enum.TextXAlignment.Left
+HeaderSub.Parent = Header
+
+local MinBtn = Instance.new("TextButton")
+MinBtn.Size = UDim2.new(0, 28, 0, 28)
+MinBtn.Position = UDim2.new(1, -38, 0.5, -14)
+MinBtn.BackgroundColor3 = Theme.SurfaceAlt
+MinBtn.Text = "–"
+MinBtn.TextColor3 = Theme.SubText
+MinBtn.Font = Enum.Font.GothamBold
+MinBtn.TextSize = 16
+MinBtn.Parent = Header
+addCorner(MinBtn, 8)
+
+FloatBtn.MouseButton1Click:Connect(function() Main.Visible = not Main.Visible end)
+MinBtn.MouseButton1Click:Connect(function() Main.Visible = false end)
+
+-- ================= LIVE STATUS DASHBOARD CARD =================
+local DashCard = Instance.new("Frame")
+DashCard.Size = UDim2.new(1, -20, 0, 68)
+DashCard.Position = UDim2.new(0, 10, 0, 48)
+DashCard.BackgroundColor3 = Theme.Surface
+DashCard.Parent = Main
+addCorner(DashCard, 11)
+local DashStroke = addStroke(DashCard, Theme.Stroke, 1, 0.3)
+
+local ModeDot = Instance.new("Frame")
+ModeDot.Size = UDim2.new(0, 8, 0, 8)
+ModeDot.Position = UDim2.new(0, 12, 0, 11)
+ModeDot.BackgroundColor3 = Theme.SubText
+ModeDot.BorderSizePixel = 0
+ModeDot.Parent = DashCard
+addCorner(ModeDot, 4)
+
+local ModeBanner = Instance.new("TextLabel")
+ModeBanner.Size = UDim2.new(1, -28, 0, 18)
+ModeBanner.Position = UDim2.new(0, 26, 0, 6)
+ModeBanner.BackgroundTransparency = 1
+ModeBanner.Text = "พร้อมใช้งาน — กดเปิดฟาร์มด้านล่าง"
+ModeBanner.TextColor3 = Theme.Text
+ModeBanner.Font = Enum.Font.GothamBold
+ModeBanner.TextSize = 11
+ModeBanner.TextXAlignment = Enum.TextXAlignment.Left
+ModeBanner.TextTruncate = Enum.TextTruncate.AtEnd
+ModeBanner.Parent = DashCard
+
+-- 4 ช่องสถิติเรียบง่าย
+local StatsRow = Instance.new("Frame")
+StatsRow.Size = UDim2.new(1, -16, 0, 34)
+StatsRow.Position = UDim2.new(0, 8, 0, 28)
+StatsRow.BackgroundTransparency = 1
+StatsRow.Parent = DashCard
+
+local StatsLayout = Instance.new("UIListLayout", StatsRow)
+StatsLayout.FillDirection = Enum.FillDirection.Horizontal
+StatsLayout.Padding = UDim.new(0, 6)
+StatsLayout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+
+local function createStatBox(title, accentColor)
+    local box = Instance.new("Frame")
+    box.Size = UDim2.new(0.236, 0, 1, 0)
+    box.BackgroundColor3 = Theme.Bg
+    box.Parent = StatsRow
+    addCorner(box, 8)
+    addStroke(box, Theme.Stroke, 1, 0.55)
+
+    local lblTitle = Instance.new("TextLabel")
+    lblTitle.Size = UDim2.new(1, 0, 0, 13)
+    lblTitle.Position = UDim2.new(0, 0, 0, 3)
+    lblTitle.BackgroundTransparency = 1
+    lblTitle.Text = title
+    lblTitle.TextColor3 = Theme.SubText
+    lblTitle.Font = Enum.Font.GothamMedium
+    lblTitle.TextSize = 9
+    lblTitle.Parent = box
+
+    local lblVal = Instance.new("TextLabel")
+    lblVal.Size = UDim2.new(1, 0, 0, 16)
+    lblVal.Position = UDim2.new(0, 0, 0, 16)
+    lblVal.BackgroundTransparency = 1
+    lblVal.Text = "0"
+    lblVal.TextColor3 = accentColor or Theme.Text
+    lblVal.Font = Enum.Font.GothamBold
+    lblVal.TextSize = 12
+    lblVal.Parent = box
+    return lblVal
+end
+
+local ValHatches = createStatBox("ฟักจริง", Theme.Ice)
+local ValPower   = createStatBox("พลังขึ้น", Theme.Purple)
+local ValX2      = createStatBox("กด x2", Theme.Gold)
+local ValCollect = createStatBox("เก็บของ", Theme.Green)
+
+-- ================= SEGMENTED TAB BAR =================
+local TabBar = Instance.new("Frame")
+TabBar.Size = UDim2.new(1, -20, 0, 32)
+TabBar.Position = UDim2.new(0, 10, 0, 122)
+TabBar.BackgroundColor3 = Theme.Surface
+TabBar.Parent = Main
+addCorner(TabBar, 9)
+addStroke(TabBar, Theme.Stroke, 1, 0.5)
+
+local TabLayout = Instance.new("UIListLayout", TabBar)
+TabLayout.FillDirection = Enum.FillDirection.Horizontal
+TabLayout.Padding = UDim.new(0, 4)
+TabLayout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+TabLayout.VerticalAlignment = Enum.VerticalAlignment.Center
+
+local Body = Instance.new("Frame")
+Body.Size = UDim2.new(1, -20, 1, -166)
+Body.Position = UDim2.new(0, 10, 0, 160)
+Body.BackgroundTransparency = 1
+Body.Parent = Main
+
+local Pages, TabBtns = {}, {}
+local function createTab(id, title)
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.new(0.32, 0, 0, 24)
+    btn.BackgroundColor3 = Theme.Surface
+    btn.TextColor3 = Theme.SubText
+    btn.Font = Enum.Font.GothamBold
+    btn.TextSize = 11
+    btn.Text = title
+    btn.AutoButtonColor = false
+    btn.Parent = TabBar
+    addCorner(btn, 7)
+
+    local page = Instance.new("ScrollingFrame")
+    page.Size = UDim2.new(1, 0, 1, 0)
+    page.BackgroundTransparency = 1
+    page.BorderSizePixel = 0
+    page.ScrollBarThickness = 3
+    page.ScrollBarImageColor3 = Theme.Stroke
+    page.AutomaticCanvasSize = Enum.AutomaticSize.Y
+    page.CanvasSize = UDim2.new(0, 0, 0, 0)
+    page.Visible = false
+    page.Parent = Body
+    addPad(page, 2, 10, 1, 4)
+
+    local layout = Instance.new("UIListLayout", page)
+    layout.Padding = UDim.new(0, 7)
+    layout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+
+    Pages[id] = page
+    TabBtns[id] = btn
+    return page, btn
+end
+
+local function switchTab(activeId)
+    for id, page in pairs(Pages) do
+        local isAct = (id == activeId)
+        page.Visible = isAct
+        tweenObj(TabBtns[id], {
+            BackgroundColor3 = isAct and Theme.Accent or Theme.Surface,
+            TextColor3 = isAct and Color3.new(1, 1, 1) or Theme.SubText,
+        }, 0.14)
+    end
+end
+
+local PageMain  = createTab("Main",  "หน้าหลัก")
+local PageEvent = createTab("Event", "อีเว้น & x2")
+local PageTune  = createTab("Tune",  "ตั้งค่า")
+
+TabBtns.Main.MouseButton1Click:Connect(function() switchTab("Main") end)
+TabBtns.Event.MouseButton1Click:Connect(function() switchTab("Event") end)
+TabBtns.Tune.MouseButton1Click:Connect(function() switchTab("Tune") end)
+
+-- ================= REUSABLE MODERN COMPONENTS =================
+local function addSection(parent, txt)
+    local l = Instance.new("TextLabel")
+    l.Size = UDim2.new(1, -2, 0, 16)
+    l.BackgroundTransparency = 1
+    l.Text = txt
+    l.TextColor3 = Theme.SubText
+    l.Font = Enum.Font.GothamBold
+    l.TextSize = 10
+    l.TextXAlignment = Enum.TextXAlignment.Left
+    l.Parent = parent
+    return l
+end
+
+-- Modern Switch Row (หัวข้อ + คำอธิบาย + สวิตช์เลื่อนสวยๆ)
+local function addSwitchCard(parent, title, subtitle, initVal, onColor, isHero, cb)
+    local card = Instance.new("TextButton")
+    card.Size = UDim2.new(1, -2, 0, isHero and 54 or 44)
+    card.BackgroundColor3 = isHero and Theme.SurfaceAlt or Theme.Surface
+    card.Text = ""
+    card.AutoButtonColor = false
+    card.Parent = parent
+    addCorner(card, 10)
+    local stroke = addStroke(card, initVal and (onColor or Theme.Green) or Theme.Stroke, isHero and 1.2 or 1, initVal and 0.25 or 0.5)
+
+    local lblTitle = Instance.new("TextLabel")
+    lblTitle.Size = UDim2.new(1, -72, 0, 18)
+    lblTitle.Position = UDim2.new(0, 12, 0, isHero and 8 or 5)
+    lblTitle.BackgroundTransparency = 1
+    lblTitle.Text = title
+    lblTitle.TextColor3 = Theme.Text
+    lblTitle.Font = Enum.Font.GothamBold
+    lblTitle.TextSize = isHero and 12 or 11
+    lblTitle.TextXAlignment = Enum.TextXAlignment.Left
+    lblTitle.TextTruncate = Enum.TextTruncate.AtEnd
+    lblTitle.Parent = card
+
+    local lblSub = Instance.new("TextLabel")
+    lblSub.Size = UDim2.new(1, -72, 0, 14)
+    lblSub.Position = UDim2.new(0, 12, 0, isHero and 28 or 23)
+    lblSub.BackgroundTransparency = 1
+    lblSub.Text = subtitle
+    lblSub.TextColor3 = Theme.SubText
+    lblSub.Font = Enum.Font.GothamMedium
+    lblSub.TextSize = 10
+    lblSub.TextXAlignment = Enum.TextXAlignment.Left
+    lblSub.TextTruncate = Enum.TextTruncate.AtEnd
+    lblSub.Parent = card
+
+    local pill = Instance.new("Frame")
+    pill.Size = UDim2.new(0, 44, 0, 24)
+    pill.Position = UDim2.new(1, -56, 0.5, -12)
+    pill.BackgroundColor3 = initVal and (onColor or Theme.Green) or Theme.SwitchOff
+    pill.BorderSizePixel = 0
+    pill.Parent = card
+    addCorner(pill, 12)
+
+    local knob = Instance.new("Frame")
+    knob.Size = UDim2.new(0, 18, 0, 18)
+    knob.Position = initVal and UDim2.new(1, -21, 0.5, -9) or UDim2.new(0, 3, 0.5, -9)
+    knob.BackgroundColor3 = Color3.new(1, 1, 1)
+    knob.BorderSizePixel = 0
+    knob.Parent = pill
+    addCorner(knob, 9)
+
+    local st = initVal
+    local function setState(nv, silent)
+        st = nv
+        local activeCol = onColor or Theme.Green
+        tweenObj(pill, { BackgroundColor3 = st and activeCol or Theme.SwitchOff }, 0.16)
+        tweenObj(knob, { Position = st and UDim2.new(1, -21, 0.5, -9) or UDim2.new(0, 3, 0.5, -9) }, 0.16)
+        tweenObj(stroke, { Color = st and activeCol or Theme.Stroke, Transparency = st and 0.2 or 0.5 }, 0.16)
+        if not silent and cb then cb(st) end
+    end
+
+    card.MouseButton1Click:Connect(function()
+        setState(not st, false)
+    end)
+    return card, setState
+end
+
+local function addStepperCard(parent, title, initVal, step, minV, maxV, suffix, isInt, cb)
+    local row = Instance.new("Frame")
+    row.Size = UDim2.new(1, -2, 0, 36)
+    row.BackgroundColor3 = Theme.Surface
+    row.Parent = parent
+    addCorner(row, 9)
+    addStroke(row, Theme.Stroke, 1, 0.55)
+
+    local val = initVal
+    local lbl = Instance.new("TextLabel")
+    lbl.Size = UDim2.new(0.56, 0, 1, 0)
+    lbl.Position = UDim2.new(0, 12, 0, 0)
+    lbl.BackgroundTransparency = 1
+    lbl.TextColor3 = Theme.Text
+    lbl.Font = Enum.Font.GothamMedium
+    lbl.TextSize = 11
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.Text = title
+    lbl.Parent = row
+
+    local valBadge = Instance.new("TextLabel")
+    valBadge.Size = UDim2.new(0, 52, 0, 22)
+    valBadge.Position = UDim2.new(1, -124, 0.5, -11)
+    valBadge.BackgroundColor3 = Theme.Bg
+    valBadge.TextColor3 = Theme.Ice
+    valBadge.Font = Enum.Font.GothamBold
+    valBadge.TextSize = 11
+    valBadge.Parent = row
+    addCorner(valBadge, 6)
+
+    local function setV(nv)
+        val = math.clamp(math.floor(nv * 100 + 0.5) / 100, minV, maxV)
+        if isInt then
+            val = math.floor(val + 0.5)
+            valBadge.Text = tostring(val) .. (suffix or "")
+        else
+            valBadge.Text = string.format("%.2f", val) .. (suffix or "")
+        end
+        if cb then cb(val) end
+    end
+
+    local minusBtn = Instance.new("TextButton")
+    minusBtn.Size = UDim2.new(0, 28, 0, 24)
+    minusBtn.Position = UDim2.new(1, -66, 0.5, -12)
+    minusBtn.BackgroundColor3 = Theme.SurfaceAlt
+    minusBtn.Text = "-"
+    minusBtn.TextColor3 = Theme.Text
+    minusBtn.Font = Enum.Font.GothamBold
+    minusBtn.TextSize = 14
+    minusBtn.Parent = row
+    addCorner(minusBtn, 6)
+
+    local plusBtn = Instance.new("TextButton")
+    plusBtn.Size = UDim2.new(0, 28, 0, 24)
+    plusBtn.Position = UDim2.new(1, -34, 0.5, -12)
+    plusBtn.BackgroundColor3 = Theme.SurfaceAlt
+    plusBtn.Text = "+"
+    plusBtn.TextColor3 = Theme.Text
+    plusBtn.Font = Enum.Font.GothamBold
+    plusBtn.TextSize = 14
+    plusBtn.Parent = row
+    addCorner(plusBtn, 6)
+
+    minusBtn.MouseButton1Click:Connect(function() setV(val - step) end)
+    plusBtn.MouseButton1Click:Connect(function() setV(val + step) end)
+    setV(initVal)
+    return setV
+end
+
+-- ================= UI DASHBOARD UPDATER =================
+local EventStatusLabel, TrainX2Info, LuckX2Info, NoteLabel, DataLabel, SpyBox
+
+local function refreshDashboard(customMsg)
+    ValHatches.Text = tostring(State.RealHatches)
+    ValPower.Text   = tostring(State.BenchTicks)
+    ValX2.Text      = tostring(State.X2Clicks)
+    ValCollect.Text = tostring(State.CollectCount)
+
+    if EventStatusLabel then
+        EventStatusLabel.Text = (State.BlizzardDetected and "สถานะ: BLIZZARD มาแล้ว! (" or "สถานะ: ปกติ (") .. State.BlizzardSource .. ")"
+        EventStatusLabel.TextColor3 = State.BlizzardDetected and Theme.Ice or Theme.SubText
+    end
+
+    local bannerText = customMsg
+    local dotCol = Theme.SubText
+    local strokeCol = Theme.Stroke
+
+    if not bannerText then
+        if State.CurrentPhase == "THROW" then
+            bannerText = State.AutoBlizzard and "BLIZZARD มาแล้ว — กำลังโยนไข่อัตโนมัติ" or "โหมดบังคับ — กำลังโยนไข่"
+            dotCol = Theme.Ice
+            strokeCol = Theme.Ice
+        elseif State.CurrentPhase == "BENCH" then
+            bannerText = State.AutoBlizzard and "รออีเว้น BLIZZARD — กำลังฝึกยกเวท" or "โหมดบังคับ — กำลังฝึกยกเวท"
+            dotCol = Theme.Purple
+            strokeCol = Theme.Purple
+        else
+            bannerText = "พักระบบ — กดเปิดฟาร์มตามอีเว้นด้านล่าง"
+            dotCol = Theme.SubText
+            strokeCol = Theme.Stroke
+        end
+    else
+        dotCol = (State.CurrentPhase == "THROW" and Theme.Ice) or (State.CurrentPhase == "BENCH" and Theme.Purple) or Theme.Green
+        strokeCol = dotCol
+    end
+
+    ModeBanner.Text = bannerText
+    ModeDot.BackgroundColor3 = dotCol
+    FloatDot.BackgroundColor3 = dotCol
+    DashStroke.Color = strokeCol
+    FloatStroke.Color = (State.CurrentPhase ~= "IDLE") and dotCol or Theme.Ice
+end
+
+-- ================= REMOTE BINDER =================
+local function scanPowerIncrease(tbl)
+    if type(tbl) ~= "table" then return end
+    local changed = {}
+    for k, v in pairs(tbl) do
+        local lk = string.lower(tostring(k))
+        if type(v) == "boolean" and lk:find("blizz") then
+            State.RemoteBlizzard = v
+            State.RemoteBlizzTime = os.clock()
+        elseif type(v) == "string" and (lk:find("event") or lk:find("weather")) then
+            local lv = string.lower(v)
+            if lv:find("blizz") then
+                State.RemoteBlizzard = true
+                State.RemoteBlizzTime = os.clock()
+            elseif State.RemoteBlizzard == true and lv ~= "" then
+                State.RemoteBlizzard = false
+                State.RemoteBlizzTime = os.clock()
+            end
+        elseif type(v) == "number" then
+            if lk:find("pow") or lk:find("str") or lk:find("bench") or lk:find("musc") or lk:find("train") or lk:find("force") then
+                local prev = PrevNumericStats[k]
+                if prev ~= nil and v > prev then
+                    State.BenchTicks = State.BenchTicks + 1
+                    table.insert(changed, tostring(k) .. "=" .. serShort(v))
+                elseif prev == nil then
+                    table.insert(changed, tostring(k) .. "=" .. serShort(v))
+                end
+                PrevNumericStats[k] = v
+            end
+        end
+    end
+    if #changed > 0 then
+        State.LastPowerText = table.concat(changed, ", ")
+        refreshDashboard()
+    end
+end
+
+local function watchLeaderstats()
+    task.spawn(function()
+        local ls = LocalPlayer:FindFirstChild("leaderstats") or LocalPlayer:WaitForChild("leaderstats", 10)
+        if not ls or _G.__EggSpace_RunId ~= MY_RUN_ID then return end
+        for _, valObj in ipairs(ls:GetChildren()) do
+            if valObj:IsA("NumberValue") or valObj:IsA("IntValue") then
+                local lk = string.lower(valObj.Name)
+                if lk:find("pow") or lk:find("str") or lk:find("bench") or lk:find("musc") or lk:find("train") or lk:find("force") then
+                    local lastV = valObj.Value
+                    trackConn(valObj.Changed:Connect(function(newV)
+                        if newV > lastV then
+                            State.BenchTicks = State.BenchTicks + 1
+                            State.LastPowerText = valObj.Name .. "=" .. tostring(newV)
+                            refreshDashboard()
+                        end
+                        lastV = newV
+                    end))
+                end
+            end
+        end
+    end)
+end
+
+local function bindRemotes()
+    RemotesFolder = ReplicatedStorage:FindFirstChild("Remotes")
+    if not RemotesFolder then
+        refreshDashboard("ไม่พบโฟลเดอร์ Remotes (เช็กแมพ)")
+        return false
+    end
+
+    ActRE  = RemotesFolder:FindFirstChild("Act")
+    FxRE   = RemotesFolder:FindFirstChild("Fx")
+    DataRE = RemotesFolder:FindFirstChild("Data")
+    NoteRE = RemotesFolder:FindFirstChild("Note")
+
+    if NoteRE and NoteRE:IsA("RemoteEvent") then
+        trackConn(NoteRE.OnClientEvent:Connect(function(kind, payload)
+            if kind == "hatchFeed" and type(payload) == "table" then
+                if payload.u == nil or tonumber(payload.u) == LocalPlayer.UserId then
+                    State.RealHatches = State.RealHatches + 1
+                    refreshDashboard()
+                end
+            end
+            local combined = string.lower(tostring(kind) .. " " .. serShort(payload))
+            if combined:find("blizz") or combined:find("พายุหิมะ") then
+                if combined:find("end") or combined:find("over") or combined:find("finish") or combined:find("หมด") then
+                    State.RemoteBlizzard = false
+                else
+                    State.RemoteBlizzard = true
+                end
+                State.RemoteBlizzTime = os.clock()
+            end
+            State.LastNote = tostring(kind) .. " | " .. serShort(payload)
+            if NoteLabel then NoteLabel.Text = "Note: " .. State.LastNote end
+        end))
+    end
+
+    if DataRE and DataRE:IsA("RemoteEvent") then
+        trackConn(DataRE.OnClientEvent:Connect(function(tbl)
+            scanPowerIncrease(tbl)
+            State.LastData = (State.LastPowerText ~= "-" and ("[" .. State.LastPowerText .. "] ") or "") .. serShort(tbl)
+            if DataLabel then DataLabel.Text = "Data: " .. State.LastData end
+        end))
+    end
+
+    if ActRE then
+        refreshDashboard()
+        return true
+    end
+    return false
+end
+
+trackConn(ReplicatedStorage.ChildAdded:Connect(function(ch)
+    if ch.Name == "Remotes" then
+        task.wait(0.2)
+        bindRemotes()
+    end
+end))
+
+-- ================= CORE ACTIONS =================
+local function setServerBench(flag)
+    if not ActRE then bindRemotes() end
+    if not ActRE then return end
+    if flag == ServerBenchSent then return end
+    ServerBenchSent = flag
+    pcall(function() ActRE:FireServer("bench", flag) end)
+    if flag and State.WalkWhileBench then
+        task.delay(0.12, function() freeMovementClientOnly(true) end)
+    elseif not flag then
+        freeMovementClientOnly(false)
+    end
+end
+
+local function doOneThrow()
+    if not ActRE then bindRemotes() end
+    if not ActRE then return false end
+
+    if State.SendStart then
+        pcall(function() ActRE:FireServer("start", getThrowCFrame()) end)
+        if State.StartGap > 0 then
+            task.wait(State.StartGap)
+        end
+    end
+
+    local payload = {
+        frame = State.ThrowFrame,
+        t     = State.ThrowT,
+        oc    = State.ForceOC,
+        lucky = State.ForceLucky,
+    }
+    local ok = pcall(function() ActRE:FireServer("throw", payload) end)
+    if ok then
+        State.SentThrows = State.SentThrows + 1
+        refreshDashboard()
+    end
+
+    if State.AutoLuckX2 then
+        task.delay(0.25, function()
+            if _G.__EggSpace_RunId ~= MY_RUN_ID then return end
+            fireLearnedX2("LUCK")
+            scanAndClickX2("LUCK")
+        end)
+    end
+    return ok
+end
+
+-- ================= TAB 1: หน้าหลัก =================
+local setAutoBlizzUI
+local BtnForceThrow, BtnForceBench, BtnStopAll
+
+local function updateQuickBtnVisuals()
+    if not BtnForceThrow then return end
+    local m = State.ManualMode
+    tweenObj(BtnForceThrow, {
+        BackgroundColor3 = (m == "THROW") and Theme.Ice or Theme.SurfaceAlt,
+        TextColor3 = (m == "THROW") and Theme.Bg or Theme.Text,
+    }, 0.14)
+    tweenObj(BtnForceBench, {
+        BackgroundColor3 = (m == "BENCH") and Theme.Purple or Theme.SurfaceAlt,
+        TextColor3 = (m == "BENCH") and Color3.new(1, 1, 1) or Theme.Text,
+    }, 0.14)
+end
+
+_, setAutoBlizzUI = addSwitchCard(
+    PageMain,
+    "Auto ฟาร์มตามอีเว้น BLIZZARD",
+    "อีเว้นมา → โยนไข่อัตโนมัติ | อีเว้นหมด → ฝึกทันที",
+    false,
+    Theme.Ice,
+    true,
+    function(on)
+        State.AutoBlizzard = on
+        if on then
+            State.ManualMode = "NONE"
+            updateQuickBtnVisuals()
+            evaluateBlizzardStatus()
+        else
+            if State.ManualMode == "NONE" then
+                State.CurrentPhase = "IDLE"
+                setServerBench(false)
+            end
+        end
+        refreshDashboard()
+    end
+)
+
+-- แถวปุ่มลัด 3 ปุ่ม: โยนเลย | ฝึกเลย | หยุดทั้งหมด
+local QuickRow = Instance.new("Frame")
+QuickRow.Size = UDim2.new(1, -2, 0, 32)
+QuickRow.BackgroundTransparency = 1
+QuickRow.Parent = PageMain
+
+local QuickLayout = Instance.new("UIListLayout", QuickRow)
+QuickLayout.FillDirection = Enum.FillDirection.Horizontal
+QuickLayout.Padding = UDim.new(0, 6)
+QuickLayout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+
+local function makeQuickBtn(txt, bg, col)
+    local b = Instance.new("TextButton")
+    b.Size = UDim2.new(0.32, 0, 1, 0)
+    b.BackgroundColor3 = bg
+    b.TextColor3 = col
+    b.Font = Enum.Font.GothamBold
+    b.TextSize = 11
+    b.Text = txt
+    b.AutoButtonColor = false
+    b.Parent = QuickRow
+    addCorner(b, 8)
+    addStroke(b, Theme.Stroke, 1, 0.45)
+    return b
+end
+
+BtnForceThrow = makeQuickBtn("โยนไข่เลย", Theme.SurfaceAlt, Theme.Text)
+BtnForceBench = makeQuickBtn("ฝึกยกเวทเลย", Theme.SurfaceAlt, Theme.Text)
+BtnStopAll    = makeQuickBtn("หยุดทั้งหมด", Theme.Rose, Color3.new(1, 1, 1))
+
+BtnForceThrow.MouseButton1Click:Connect(function()
+    if State.AutoBlizzard then
+        State.AutoBlizzard = false
+        setAutoBlizzUI(false, true)
+    end
+    State.ManualMode = (State.ManualMode == "THROW") and "NONE" or "THROW"
+    if State.ManualMode == "NONE" then State.CurrentPhase = "IDLE" end
+    updateQuickBtnVisuals()
+    refreshDashboard()
+end)
+
+BtnForceBench.MouseButton1Click:Connect(function()
+    if State.AutoBlizzard then
+        State.AutoBlizzard = false
+        setAutoBlizzUI(false, true)
+    end
+    State.ManualMode = (State.ManualMode == "BENCH") and "NONE" or "BENCH"
+    if State.ManualMode == "NONE" then
+        State.CurrentPhase = "IDLE"
+        setServerBench(false)
+    end
+    updateQuickBtnVisuals()
+    refreshDashboard()
+end)
+
+BtnStopAll.MouseButton1Click:Connect(function()
+    State.AutoBlizzard = false
+    State.ManualMode = "NONE"
+    State.CurrentPhase = "IDLE"
+    setAutoBlizzUI(false, true)
+    updateQuickBtnVisuals()
+    ServerBenchSent = true
+    setServerBench(false)
+    if ActRE then pcall(function() ActRE:FireServer("menu", "") end) end
+    freeMovementClientOnly(true)
+    refreshDashboard("หยุดฟาร์มทั้งหมดและออกฝึกแล้ว")
+end)
+
+addSwitchCard(
+    PageMain,
+    "Auto กด x2 ฝึก (ตอนกำลังฝึก)",
+    "กดปุ่ม x2 ฝึกที่เด้งขึ้นมาอัตโนมัติ + ยิงคำสั่งที่จับไว้",
+    State.AutoTrainX2,
+    Theme.Purple,
+    false,
+    function(on) State.AutoTrainX2 = on end
+)
+
+addSwitchCard(
+    PageMain,
+    "Auto กด x2 โชค (ตอนโยนไข่)",
+    "บังคับ lucky=true + กดปุ่ม x2 โชคระหว่างไข่ลอย",
+    State.AutoLuckX2,
+    Theme.Gold,
+    false,
+    function(on)
+        State.AutoLuckX2 = on
+        State.ForceLucky = on
+    end
+)
+
+addSwitchCard(
+    PageMain,
+    "เดินได้ตอนฝึก (ไม่หลุดฝึก)",
+    "ฝึกไปเดินไปได้อิสระ + กันเกมสั่งออกฝึกเอง",
+    State.WalkWhileBench,
+    Theme.Green,
+    false,
+    function(on)
+        State.WalkWhileBench = on
+        if on then freeMovementClientOnly(true) end
+    end
+)
+
+addSwitchCard(
+    PageMain,
+    "Auto เก็บทั้งหมด (collectAll)",
+    "เก็บของอัตโนมัติต่อเนื่องตลอดเวลา",
+    false,
+    Theme.Accent,
+    false,
+    function(on)
+        State.AutoCollect = on
+        if on then
+            task.spawn(function()
+                while State.AutoCollect and _G.__EggSpace_RunId == MY_RUN_ID do
+                    if not ActRE then bindRemotes() end
+                    if ActRE then
+                        pcall(function() ActRE:FireServer("collectAll") end)
+                        State.CollectCount = State.CollectCount + 1
+                        refreshDashboard()
+                    end
+                    task.wait(math.max(State.CollectDelay, 0.15))
+                end
+            end)
+        end
+    end
+)
+
+-- ================= TAB 2: อีเว้น & จับปุ่ม x2 =================
+addSection(PageEvent, "ตัวตรวจจับอีเว้น BLIZZARD (ทุก 30 นาที)")
+
+local EventCard = Instance.new("Frame")
+EventCard.Size = UDim2.new(1, -2, 0, 58)
+EventCard.BackgroundColor3 = Theme.Surface
+EventCard.Parent = PageEvent
+addCorner(EventCard, 10)
+addStroke(EventCard, Theme.Ice, 1, 0.5)
+
+EventStatusLabel = Instance.new("TextLabel")
+EventStatusLabel.Size = UDim2.new(1, -20, 0, 20)
+EventStatusLabel.Position = UDim2.new(0, 10, 0, 6)
+EventStatusLabel.BackgroundTransparency = 1
+EventStatusLabel.Text = "สถานะ: กำลังตรวจสอบ..."
+EventStatusLabel.TextColor3 = Theme.SubText
+EventStatusLabel.Font = Enum.Font.GothamBold
+EventStatusLabel.TextSize = 10
+EventStatusLabel.TextXAlignment = Enum.TextXAlignment.Left
+EventStatusLabel.TextTruncate = Enum.TextTruncate.AtEnd
+EventStatusLabel.Parent = EventCard
+
+local ScanNowBtn = Instance.new("TextButton")
+ScanNowBtn.Size = UDim2.new(1, -20, 0, 24)
+ScanNowBtn.Position = UDim2.new(0, 10, 0, 28)
+ScanNowBtn.BackgroundColor3 = Theme.IceDark
+ScanNowBtn.TextColor3 = Theme.Ice
+ScanNowBtn.Font = Enum.Font.GothamBold
+ScanNowBtn.TextSize = 10
+ScanNowBtn.Text = "สแกนหาอีเว้น BLIZZARD ตอนนี้"
+ScanNowBtn.Parent = EventCard
+addCorner(ScanNowBtn, 6)
+ScanNowBtn.MouseButton1Click:Connect(function()
+    evaluateBlizzardStatus()
+    refreshDashboard()
+end)
+
+addSwitchCard(
+    PageEvent,
+    "ซิงก์นาฬิกาทุก 30 นาที (ระบบสำรอง)",
+    "เปิดไว้ถ้าเกมใช้แค่รูปภาพไม่มีคำว่า Blizzard",
+    State.UseClockSync,
+    Theme.Ice,
+    false,
+    function(on)
+        State.UseClockSync = on
+        evaluateBlizzardStatus()
+        refreshDashboard()
+    end
+)
+
+addStepperCard(PageEvent, "ระยะเวลาอีเว้น (นาที)", State.ClockDurationMin, 1, 1, 20, "น.", true, function(v)
+    State.ClockDurationMin = v
+end)
+addStepperCard(PageEvent, "ชดเชยนาทีเกิด (0=:00/:30)", State.ClockOffsetMin, 1, 0, 29, "น.", true, function(v)
+    State.ClockOffsetMin = v
+end)
+
+addSection(PageEvent, "จับคำสั่งปุ่ม x2 (กดแล้วไปแตะปุ่มในเกมเอง 1 ครั้ง)")
+
+local LearnRow = Instance.new("Frame")
+LearnRow.Size = UDim2.new(1, -2, 0, 32)
+LearnRow.BackgroundTransparency = 1
+LearnRow.Parent = PageEvent
+
+local BtnLearnTrain = Instance.new("TextButton")
+BtnLearnTrain.Size = UDim2.new(0.49, 0, 1, 0)
+BtnLearnTrain.BackgroundColor3 = Theme.PurpleDark
+BtnLearnTrain.TextColor3 = Theme.Text
+BtnLearnTrain.Font = Enum.Font.GothamBold
+BtnLearnTrain.TextSize = 10
+BtnLearnTrain.Text = "จับปุ่ม x2 ฝึก"
+BtnLearnTrain.Parent = LearnRow
+addCorner(BtnLearnTrain, 8)
+addStroke(BtnLearnTrain, Theme.Purple, 1, 0.35)
+
+local BtnLearnLuck = Instance.new("TextButton")
+BtnLearnLuck.Size = UDim2.new(0.49, 0, 1, 0)
+BtnLearnLuck.Position = UDim2.new(0.51, 0, 0, 0)
+BtnLearnLuck.BackgroundColor3 = Theme.SurfaceAlt
+BtnLearnLuck.TextColor3 = Theme.Gold
+BtnLearnLuck.Font = Enum.Font.GothamBold
+BtnLearnLuck.TextSize = 10
+BtnLearnLuck.Text = "จับปุ่ม x2 โชค"
+BtnLearnLuck.Parent = LearnRow
+addCorner(BtnLearnLuck, 8)
+addStroke(BtnLearnLuck, Theme.Gold, 1, 0.35)
+
+local function updateLearnVisuals()
+    BtnLearnTrain.Text = (State.LearnTarget == "TRAIN") and "รอคุณแตะปุ่ม x2 ฝึก..." or "จับปุ่ม x2 ฝึก"
+    BtnLearnLuck.Text  = (State.LearnTarget == "LUCK")  and "รอคุณแตะปุ่ม x2 โชค..." or "จับปุ่ม x2 โชค"
+end
+
+BtnLearnTrain.MouseButton1Click:Connect(function()
+    State.LearnTarget = (State.LearnTarget == "TRAIN") and "NONE" or "TRAIN"
+    updateLearnVisuals()
+end)
+
+BtnLearnLuck.MouseButton1Click:Connect(function()
+    State.LearnTarget = (State.LearnTarget == "LUCK") and "NONE" or "LUCK"
+    updateLearnVisuals()
+end)
+
+local LearnedCard = Instance.new("Frame")
+LearnedCard.Size = UDim2.new(1, -2, 0, 44)
+LearnedCard.BackgroundColor3 = Theme.Surface
+LearnedCard.Parent = PageEvent
+addCorner(LearnedCard, 9)
+addStroke(LearnedCard, Theme.Stroke, 1, 0.5)
+
+TrainX2Info = Instance.new("TextLabel")
+TrainX2Info.Size = UDim2.new(1, -16, 0, 18)
+TrainX2Info.Position = UDim2.new(0, 8, 0, 4)
+TrainX2Info.BackgroundTransparency = 1
+TrainX2Info.TextColor3 = Theme.Purple
+TrainX2Info.Font = Enum.Font.Code
+TrainX2Info.TextSize = 9
+TrainX2Info.TextXAlignment = Enum.TextXAlignment.Left
+TrainX2Info.TextTruncate = Enum.TextTruncate.AtEnd
+TrainX2Info.Text = "x2 ฝึก: " .. State.TrainX2Label
+TrainX2Info.Parent = LearnedCard
+
+LuckX2Info = Instance.new("TextLabel")
+LuckX2Info.Size = UDim2.new(1, -16, 0, 18)
+LuckX2Info.Position = UDim2.new(0, 8, 0, 22)
+LuckX2Info.BackgroundTransparency = 1
+LuckX2Info.TextColor3 = Theme.Gold
+LuckX2Info.Font = Enum.Font.Code
+LuckX2Info.TextSize = 9
+LuckX2Info.TextXAlignment = Enum.TextXAlignment.Left
+LuckX2Info.TextTruncate = Enum.TextTruncate.AtEnd
+LuckX2Info.Text = "x2 โชค: " .. State.LuckX2Label
+LuckX2Info.Parent = LearnedCard
+
+local LogBtnRow = Instance.new("Frame")
+LogBtnRow.Size = UDim2.new(1, -2, 0, 26)
+LogBtnRow.BackgroundTransparency = 1
+LogBtnRow.Parent = PageEvent
+
+local CopyLogBtn = Instance.new("TextButton")
+CopyLogBtn.Size = UDim2.new(0.49, 0, 1, 0)
+CopyLogBtn.BackgroundColor3 = Theme.Accent
+CopyLogBtn.TextColor3 = Color3.new(1, 1, 1)
+CopyLogBtn.Font = Enum.Font.GothamBold
+CopyLogBtn.TextSize = 10
+CopyLogBtn.Text = "คัดลอก Log ที่จับได้"
+CopyLogBtn.Parent = LogBtnRow
+addCorner(CopyLogBtn, 7)
+CopyLogBtn.MouseButton1Click:Connect(function()
+    local txt = "Train=" .. State.TrainX2Label .. "\nLuck=" .. State.LuckX2Label .. "\nLogs:\n" .. table.concat(CapturedLogs, "\n")
+    pcall(function()
+        if setclipboard then setclipboard(txt) elseif toclipboard then toclipboard(txt) end
+    end)
+    refreshDashboard("คัดลอก Log แล้ว")
+end)
+
+local ClearLearnBtn = Instance.new("TextButton")
+ClearLearnBtn.Size = UDim2.new(0.49, 0, 1, 0)
+ClearLearnBtn.Position = UDim2.new(0.51, 0, 0, 0)
+ClearLearnBtn.BackgroundColor3 = Theme.SurfaceAlt
+ClearLearnBtn.TextColor3 = Theme.SubText
+ClearLearnBtn.Font = Enum.Font.GothamBold
+ClearLearnBtn.TextSize = 10
+ClearLearnBtn.Text = "ล้างค่าที่จับไว้"
+ClearLearnBtn.Parent = LogBtnRow
+addCorner(ClearLearnBtn, 7)
+ClearLearnBtn.MouseButton1Click:Connect(function()
+    LearnedRemotes.TRAIN = nil
+    LearnedRemotes.LUCK = nil
+    CapturedLogs = {}
+    State.TrainX2Label = "ใช้สแกน UI อัตโนมัติ"
+    State.LuckX2Label  = "ใช้สแกน UI + lucky=true"
+    TrainX2Info.Text = "x2 ฝึก: " .. State.TrainX2Label
+    LuckX2Info.Text  = "x2 โชค: " .. State.LuckX2Label
+    refreshDashboard("ล้างค่าที่จับไว้แล้ว")
+end)
+
+-- ================= TAB 3: ตั้งค่า =================
+addSection(PageTune, "ความเร็วและค่าการโยนไข่")
+addStepperCard(PageTune, "Delay รอบโยน", State.ThrowDelay, 0.10, 0.05, 5.00, "s", false, function(v)
+    State.ThrowDelay = v
+end)
+addStepperCard(PageTune, "เว้น start -> throw", State.StartGap, 0.05, 0.00, 1.50, "s", false, function(v)
+    State.StartGap = v
+end)
+addStepperCard(PageTune, "ค่า t ตอนโยน", State.ThrowT, 0.10, 0.10, 10.0, "", false, function(v)
+    State.ThrowT = v
+end)
+addSwitchCard(PageTune, "ส่ง start ก่อนโยน", "ช่วยให้เซิร์ฟเวอร์รับการโยนแม่นยำขึ้น", State.SendStart, Theme.Green, false, function(on)
+    State.SendStart = on
+end)
+addSwitchCard(PageTune, "บังคับ oc = true (Overcharge)", "ส่งสถานะ Overcharge ไปพร้อมการโยน", State.ForceOC, Theme.Purple, false, function(on)
+    State.ForceOC = on
+end)
+
+addSection(PageTune, "การเดิน & ระบบเสริม")
+addStepperCard(PageTune, "ความเร็วเดิน (WalkSpeed)", State.WalkSpeed, 4, 16, 100, "", true, function(v)
+    State.WalkSpeed = v
+    if State.WalkWhileBench then freeMovementClientOnly(false) end
+end)
+addStepperCard(PageTune, "Delay เก็บของ", State.CollectDelay, 0.10, 0.15, 5.00, "s", false, function(v)
+    State.CollectDelay = v
+end)
+addSwitchCard(PageTune, "กันเกมสั่งออกฝึกเองตอนเดิน/กระโดด", "บล็อก bench=false ที่ตัวเกมส่งเอง", State.BlockAutoUnbench, Theme.Ice, false, function(on)
+    State.BlockAutoUnbench = on
+end)
+addSwitchCard(PageTune, "Anti-AFK กันหลุด 20 นาที", "ป้องกันการโดนเตะออกเมื่อปล่อยฟาร์มยาว", State.AntiAFK, Theme.Green, false, function(on)
+    State.AntiAFK = on
+end)
+
+local UnstuckBtn = Instance.new("TextButton")
+UnstuckBtn.Size = UDim2.new(1, -2, 0, 32)
+UnstuckBtn.BackgroundColor3 = Theme.IceDark
+UnstuckBtn.TextColor3 = Theme.Ice
+UnstuckBtn.Font = Enum.Font.GothamBold
+UnstuckBtn.TextSize = 11
+UnstuckBtn.Text = "ปลดล็อกตัวละครให้เดินได้ (ไม่หลุดฝึก)"
+UnstuckBtn.Parent = PageTune
+addCorner(UnstuckBtn, 9)
+addStroke(UnstuckBtn, Theme.Ice, 1, 0.4)
+UnstuckBtn.MouseButton1Click:Connect(function()
+    freeMovementClientOnly(true)
+    refreshDashboard("ปลดล็อกเดินแล้ว")
+end)
+
+local LiveInfoCard = Instance.new("Frame")
+LiveInfoCard.Size = UDim2.new(1, -2, 0, 44)
+LiveInfoCard.BackgroundColor3 = Theme.Surface
+LiveInfoCard.Parent = PageTune
+addCorner(LiveInfoCard, 9)
+addStroke(LiveInfoCard, Theme.Stroke, 1, 0.5)
+
+NoteLabel = Instance.new("TextLabel")
+NoteLabel.Size = UDim2.new(1, -14, 0, 18)
+NoteLabel.Position = UDim2.new(0, 8, 0, 4)
+NoteLabel.BackgroundTransparency = 1
+NoteLabel.TextColor3 = Theme.Gold
+NoteLabel.Font = Enum.Font.Code
+NoteLabel.TextSize = 9
+NoteLabel.TextXAlignment = Enum.TextXAlignment.Left
+NoteLabel.TextTruncate = Enum.TextTruncate.AtEnd
+NoteLabel.Text = "Note: " .. State.LastNote
+NoteLabel.Parent = LiveInfoCard
+
+DataLabel = Instance.new("TextLabel")
+DataLabel.Size = UDim2.new(1, -14, 0, 18)
+DataLabel.Position = UDim2.new(0, 8, 0, 22)
+DataLabel.BackgroundTransparency = 1
+DataLabel.TextColor3 = Theme.SubText
+DataLabel.Font = Enum.Font.Code
+DataLabel.TextSize = 9
+DataLabel.TextXAlignment = Enum.TextXAlignment.Left
+DataLabel.TextTruncate = Enum.TextTruncate.AtEnd
+DataLabel.Text = "Data: -"
+DataLabel.Parent = LiveInfoCard
+
+-- ================= MAIN AUTOMATION LOOPS =================
+-- ลูป 1: ตรวจสอบอีเว้น BLIZZARD ทุก 1 วินาที
+task.spawn(function()
+    while _G.__EggSpace_RunId == MY_RUN_ID do
+        pcall(evaluateBlizzardStatus)
+        if EventStatusLabel then
+            EventStatusLabel.Text = (State.BlizzardDetected and "สถานะ: BLIZZARD มาแล้ว! (" or "สถานะ: ปกติ (") .. State.BlizzardSource .. ")"
+            EventStatusLabel.TextColor3 = State.BlizzardDetected and Theme.Ice or Theme.SubText
+        end
+        task.wait(1.0)
+    end
+end)
+
+-- ลูป 2: ตัวจัดการโหมด (Blizzard -> โยน | หมดอีเว้น -> ฝึก | หรือ Manual Override)
+task.spawn(function()
+    while _G.__EggSpace_RunId == MY_RUN_ID do
+        local targetPhase = "IDLE"
+        if State.AutoBlizzard then
+            targetPhase = State.BlizzardDetected and "THROW" or "BENCH"
+        elseif State.ManualMode == "THROW" then
+            targetPhase = "THROW"
+        elseif State.ManualMode == "BENCH" then
+            targetPhase = "BENCH"
+        end
+
+        if targetPhase ~= State.CurrentPhase then
+            State.CurrentPhase = targetPhase
+            if targetPhase == "THROW" then
+                setServerBench(false)
+                task.wait(0.15)
+            elseif targetPhase == "BENCH" then
+                setServerBench(true)
+            else
+                setServerBench(false)
+            end
+            refreshDashboard()
+        end
+
+        if State.CurrentPhase == "THROW" then
+            doOneThrow()
+            task.wait(math.max(State.ThrowDelay, 0.05))
+        elseif State.CurrentPhase == "BENCH" then
+            if not ServerBenchSent then
+                setServerBench(true)
+            end
+            if State.AutoTrainX2 then
+                fireLearnedX2("TRAIN")
+            end
+            task.wait(0.40)
+        else
+            task.wait(0.20)
+        end
+    end
+end)
+
+-- ลูป 3: Auto กดปุ่ม UI x2 ฝึก / x2 โชค (ทำงานแม้ตอนกดมือเอง!)
+task.spawn(function()
+    while _G.__EggSpace_RunId == MY_RUN_ID do
+        if State.AutoTrainX2 and (State.CurrentPhase == "BENCH" or ServerBenchSent or State.CurrentPhase == "IDLE") then
+            pcall(scanAndClickX2, "TRAIN")
+        end
+        if State.AutoLuckX2 and (State.CurrentPhase == "THROW" or State.CurrentPhase == "IDLE") then
+            pcall(scanAndClickX2, "LUCK")
+        end
+        task.wait(0.15)
+    end
+end)
+
+-- ================= HOOK: กันหลุดฝึก + จับคำสั่งปุ่ม x2 ฝึก / x2 โชค =================
+_G.__EggSpace_ShouldBlockUnbenchV7 = function()
+    return State.WalkWhileBench and State.BlockAutoUnbench
+end
+
+_G.__EggSpace_LearnCbV7 = function(remoteObj, method, packedArgs)
+    local target = State.LearnTarget
+    if target == "NONE" then return end
+    local a1 = packedArgs[1]
+    if a1 == "collectAll" or a1 == "track" or a1 == "bench" or a1 == "start" or a1 == "throw" or a1 == "menu" then
+        return
+    end
+
+    local argStrs = {}
+    for i = 1, (packedArgs.n or #packedArgs) do
+        table.insert(argStrs, serShort(packedArgs[i]))
+    end
+    local line = string.format("%s:%s(%s)", remoteObj.Name, method, table.concat(argStrs, ", "))
+    if #CapturedLogs >= 12 then table.remove(CapturedLogs, 1) end
+    table.insert(CapturedLogs, "[" .. target .. "] " .. line)
+
+    LearnedRemotes[target] = {
+        remote = remoteObj,
+        method = method,
+        args   = packedArgs,
+    }
+    if target == "TRAIN" then
+        State.TrainX2Label = line
+        if TrainX2Info then TrainX2Info.Text = "x2 ฝึก: " .. line end
+    elseif target == "LUCK" then
+        State.LuckX2Label = line
+        if LuckX2Info then LuckX2Info.Text = "x2 โชค: " .. line end
+    end
+
+    State.LearnTarget = "NONE"
+    updateLearnVisuals()
+    refreshDashboard("จำปุ่ม x2 " .. (target == "TRAIN" and "ฝึก" or "โชค") .. " แล้ว!")
+end
+
+-- เชื่อมกับ Hook เก่าถ้ารันทับโดยไม่รีเกม เพื่อไม่ให้ Hook ซ้อนกัน
+if _G.__EggSpace_HookedV6 then
+    _G.__EggSpace_ShouldBlockUnbenchV6 = _G.__EggSpace_ShouldBlockUnbenchV7
+    _G.__EggSpace_LearnCbV6 = _G.__EggSpace_LearnCbV7
+elseif not _G.__EggSpace_HookedV7 then
+    pcall(function()
+        if hookmetamethod and getnamecallmethod and checkcaller then
+            local wrap = newcclosure or function(f) return f end
+            local oldNC
+            oldNC = hookmetamethod(game, "__namecall", wrap(function(self, ...)
+                if not checkcaller() then
+                    local m = getnamecallmethod()
+                    if (m == "FireServer" or m == "InvokeServer") and typeof(self) == "Instance" then
+                        if m == "FireServer" and self.Name == "Act" then
+                            local a1, a2 = ...
+                            if a1 == "bench" and a2 == false then
+                                local blocker = _G.__EggSpace_ShouldBlockUnbenchV7
+                                if blocker and blocker() then
+                                    return nil
+                                end
+                            end
+                        end
+                        local cb = _G.__EggSpace_LearnCbV7
+                        if cb then
+                            local packed = table.pack(...)
+                            task.defer(cb, self, m, packed)
+                        end
+                    end
+                end
+                return oldNC(self, ...)
+            end))
+            _G.__EggSpace_HookedV7 = true
+        end
+    end)
+end
+
+-- ================= STARTUP =================
+switchTab("Main")
+bindRemotes()
+watchLeaderstats()
+evaluateBlizzardStatus()
+refreshDashboard()
