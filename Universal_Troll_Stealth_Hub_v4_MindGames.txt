@@ -1,0 +1,1105 @@
+-- Universal Troll & Stealth Hub v4 — MIND GAMES / CONFUSION (ใช้ได้กับทุกแมพ | Delta Mobile Friendly)
+-- อัปเกรดจาก v3 เพิ่มลูกเล่นสาย "ทำให้งง / ปั่นประสาท / หลอกตา":
+--   * โผล่แว็บ-หายวับ (Peek-a-Boo Blink): วาร์ปโผล่จ่อระยะประชิดแค่เสี้ยววิแล้ววาร์ปหาย/ถอยกลับวนไป
+--   * เดินเลียนแบบเงา (Shadow Mimic): เดินตามหลังเยื้องข้างแบบเงาตามตัวเวลาเป้าขยับ
+--   * โคจรสลับทิศไป-มา (Erratic Zigzag / Pendulum): พุ่งโคจรสลับซ้าย-ขวา/หน้า-หลังแบบคาดเดาไม่ได้
+--   * ล็อกหันเข้าหา/จ้องไม่วางตา (Lock Gaze): หันหน้าเข้าหาเป้าหมายตลอดเวลาแม้ตอนเคลื่อนที่
+--   * สุ่มท่าปั่นประสาท (Mind Chaos Mix): ผสมการโผล่วับๆ แวมๆ + สลับข้าง + กระโดด/หมุน ให้เป้าจับทางไม่ถูก
+--   * ยังคงระบบ หายตัว (Stealth Mode) + เดินทะลุสิ่งของ + ส่องกล้องตามเป้าหมาย + กระแทกแรง + ค้นหารายชื่อ
+
+local Players           = game:GetService("Players")
+local RunService        = game:GetService("RunService")
+local TweenService      = game:GetService("TweenService")
+local UserInputService  = game:GetService("UserInputService")
+local VirtualUser       = game:GetService("VirtualUser")
+
+local LocalPlayer = Players.LocalPlayer
+
+-- ================= CLEANUP OLD INSTANCE =================
+_G.__TrollHub_RunId = (_G.__TrollHub_RunId or 0) + 1
+local MY_RUN_ID = _G.__TrollHub_RunId
+
+if _G.__TrollHub_Conns then
+    for _, c in ipairs(_G.__TrollHub_Conns) do
+        pcall(function() c:Disconnect() end)
+    end
+end
+_G.__TrollHub_Conns = {}
+
+local function trackConn(conn)
+    if conn then table.insert(_G.__TrollHub_Conns, conn) end
+    return conn
+end
+
+-- ================= STATE =================
+local State = {
+    Invisible       = false, -- หายตัว
+    KeepCollision   = false, -- เดินทะลุสิ่งของตอนหายตัว
+    SpectateTarget  = false, -- แอบส่องกล้องตามเป้าหมาย
+    SelectedPlayer  = nil,   -- ชื่อเป้าหมาย
+    PlayerFilter    = "",    -- คำค้นหารายชื่อ
+    FollowMode      = "NONE",-- "NONE" | "BEHIND" | "ABOVE" | "ORBIT" | "CREEP" | "SHADOW" | "ZIGZAG"
+    PeekBlink       = false, -- โผล่แว็บจ่อๆ แล้วหาย/ถอยสลับจังหวะ
+    LockGaze        = false, -- หันหน้าเข้าหาเป้าหมายตลอดเวลา
+    MindChaos       = false, -- ปั่นให้งงจับทางไม่ได้ (โผล่วับๆ + สลับทิศ + หมุน/กระโดด)
+    FlingLoop       = false, -- กระแทก/ชนเป้าหมายซ้ำๆ
+    HeavyFling      = true,  -- กระแทกแรงจัดเต็ม
+    BlitzSideSwap   = false, -- พุ่งสลับหน้า-หลังกระแทกถี่
+    RandomTarget    = false, -- สุ่มเปลี่ยนเป้าหมายแกล้งเรื่อยๆ
+    SpinTroll       = false, -- หมุนปั่นเร็ว
+    SpamJump        = false, -- กระโดดรัวๆ ปั่นประสาท
+    AntiAFK         = true,
+    FollowDist      = 4.0,
+    OrbitRadius     = 5.5,
+    OrbitSpeed      = 7.0,
+    FlingPower      = 155,
+    SavedPartsTrans = {},
+    SavedDecalsTrans= {},
+}
+
+local SavedCFrameBeforeInvis = nil
+local OrbitAngle = 0
+local BlitzToggle = false
+local PeekVisiblePhase = false
+local ZigzagPhase = 0
+
+-- ================= HELPERS =================
+local function tweenObj(obj, props, dur)
+    pcall(function()
+        TweenService:Create(obj, TweenInfo.new(dur or 0.16, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), props):Play()
+    end)
+end
+
+local function getCharParts(char)
+    local parts, decals = {}, {}
+    if not char then return parts, decals end
+    for _, d in ipairs(char:GetDescendants()) do
+        if d:IsA("BasePart") and d.Name ~= "HumanoidRootPart" then
+            table.insert(parts, d)
+        elseif d:IsA("Decal") or d:IsA("Texture") then
+            table.insert(decals, d)
+        end
+    end
+    return parts, decals
+end
+
+local function applyInvisibility(enable)
+    local char = LocalPlayer.Character
+    if not char then return end
+    local hrp = char:FindFirstChild("HumanoidRootPart")
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    local parts, decals = getCharParts(char)
+
+    if enable then
+        if not SavedCFrameBeforeInvis and hrp and hrp:IsA("BasePart") then
+            SavedCFrameBeforeInvis = hrp.CFrame
+        end
+        for _, p in ipairs(parts) do
+            if State.SavedPartsTrans[p] == nil then
+                State.SavedPartsTrans[p] = p.LocalTransparencyModifier
+            end
+            p.LocalTransparencyModifier = 1
+            if p:IsA("MeshPart") or p:IsA("Part") then
+                if not State.KeepCollision then
+                    p.CanCollide = false
+                end
+            end
+        end
+        for _, dc in ipairs(decals) do
+            if State.SavedDecalsTrans[dc] == nil then
+                State.SavedDecalsTrans[dc] = dc.Transparency
+            end
+            dc.Transparency = 1
+        end
+        for _, d in ipairs(char:GetDescendants()) do
+            if d:IsA("BillboardGui") then
+                pcall(function() d.Enabled = false end)
+            end
+        end
+        if hum then
+            hum.PlatformStand = false
+        end
+    else
+        for p, _ in pairs(State.SavedPartsTrans) do
+            if p and p.Parent then
+                p.LocalTransparencyModifier = 0
+                if not State.KeepCollision then
+                    p.CanCollide = true
+                end
+            end
+        end
+        for dc, oldT in pairs(State.SavedDecalsTrans) do
+            if dc and dc.Parent then
+                dc.Transparency = oldT or 0
+            end
+        end
+        for _, d in ipairs(char:GetDescendants()) do
+            if d:IsA("BillboardGui") then
+                pcall(function() d.Enabled = true end)
+            end
+        end
+        State.SavedPartsTrans = {}
+        State.SavedDecalsTrans = {}
+        SavedCFrameBeforeInvis = nil
+    end
+end
+
+local function findTargetPlayer()
+    if not State.SelectedPlayer then return nil end
+    local p = Players:FindFirstChild(State.SelectedPlayer)
+    if p and p ~= LocalPlayer and p.Character then
+        return p
+    end
+    return nil
+end
+
+local function getTargetHRP(player)
+    if not player or not player.Character then return nil end
+    return player.Character:FindFirstChild("HumanoidRootPart")
+end
+
+local function syncCameraSubject()
+    local cam = workspace.CurrentCamera
+    if not cam then return end
+    if State.SpectateTarget then
+        local target = findTargetPlayer()
+        local tHum = target and target.Character and target.Character:FindFirstChildOfClass("Humanoid")
+        if tHum then
+            cam.CameraType = Enum.CameraType.Custom
+            cam.CameraSubject = tHum
+            return
+        end
+    end
+    local myHum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+    if myHum then
+        cam.CameraType = Enum.CameraType.Custom
+        cam.CameraSubject = myHum
+    end
+end
+
+local function teleportToTarget(offsetVec)
+    local target = findTargetPlayer()
+    local tHRP = getTargetHRP(target)
+    local char = LocalPlayer.Character
+    local myHRP = char and char:FindFirstChild("HumanoidRootPart")
+    if not (tHRP and myHRP and myHRP:IsA("BasePart")) then return false end
+
+    local cf = tHRP.CFrame * CFrame.new(offsetVec or Vector3.new(0, 0, State.FollowDist))
+    myHRP.AssemblyLinearVelocity = Vector3.zero
+    myHRP.AssemblyAngularVelocity = Vector3.zero
+    myHRP.CFrame = cf
+    return true
+end
+
+local function bumpOrFlingTarget()
+    local target = findTargetPlayer()
+    local tHRP = getTargetHRP(target)
+    local char = LocalPlayer.Character
+    local myHRP = char and char:FindFirstChild("HumanoidRootPart")
+    if not (tHRP and myHRP and myHRP:IsA("BasePart")) then return false end
+
+    local powerMult = State.HeavyFling and 1.45 or 1.0
+    local effPower = State.FlingPower * powerMult
+    local pushDir = (tHRP.Position - myHRP.Position)
+    if pushDir.Magnitude < 0.2 then
+        pushDir = tHRP.CFrame.LookVector + Vector3.new(0, 0.45, 0)
+    end
+    pushDir = pushDir.Unit
+
+    local zOff = -1.35
+    if State.BlitzSideSwap then
+        BlitzToggle = not BlitzToggle
+        zOff = BlitzToggle and -1.8 or 1.8
+    end
+
+    myHRP.CFrame = tHRP.CFrame * CFrame.new(0, 0, zOff)
+    myHRP.AssemblyLinearVelocity = pushDir * effPower + Vector3.new(0, effPower * (State.HeavyFling and 0.65 or 0.45), 0)
+    myHRP.AssemblyAngularVelocity = State.HeavyFling and Vector3.new(45, 95, 45) or Vector3.new(0, 45, 0)
+    return true
+end
+
+-- Anti-AFK
+trackConn(LocalPlayer.Idled:Connect(function()
+    if State.AntiAFK then
+        pcall(function()
+            VirtualUser:CaptureController()
+            VirtualUser:ClickButton2(Vector2.new())
+        end)
+    end
+end))
+
+-- ================= UI (MODERN DARK TROLL HUB v4 MIND GAMES) =================
+local function safeParentGui(gui)
+    local targets = {}
+    pcall(function()
+        if gethui then
+            local h = gethui()
+            if h then table.insert(targets, h) end
+        end
+    end)
+    pcall(function()
+        local cg = game:GetService("CoreGui")
+        if cg then table.insert(targets, cg) end
+    end)
+    pcall(function()
+        local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui") or LocalPlayer:WaitForChild("PlayerGui", 5)
+        if pg then table.insert(targets, pg) end
+    end)
+    for _, parent in ipairs(targets) do
+        pcall(function()
+            local old = parent:FindFirstChild("UniversalTrollHub_Delta")
+            if old then old:Destroy() end
+        end)
+    end
+    for _, parent in ipairs(targets) do
+        local ok = pcall(function() gui.Parent = parent end)
+        if ok and gui.Parent == parent then return true end
+    end
+    return false
+end
+
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = "UniversalTrollHub_Delta"
+ScreenGui.ResetOnSpawn = false
+ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+ScreenGui.DisplayOrder = 9999
+ScreenGui.IgnoreGuiInset = false
+safeParentGui(ScreenGui)
+
+local C = {
+    Bg         = Color3.fromRGB(14, 15, 22),
+    Surface    = Color3.fromRGB(22, 24, 35),
+    SurfaceAlt = Color3.fromRGB(30, 33, 48),
+    Header     = Color3.fromRGB(18, 20, 30),
+    Stroke     = Color3.fromRGB(52, 58, 82),
+    Text       = Color3.fromRGB(244, 246, 255),
+    SubText    = Color3.fromRGB(148, 156, 184),
+    NeonPink   = Color3.fromRGB(236, 72, 153),
+    NeonCyan   = Color3.fromRGB(34, 211, 238),
+    NeonViolet = Color3.fromRGB(168, 85, 247),
+    NeonGreen  = Color3.fromRGB(52, 211, 153),
+    NeonAmber  = Color3.fromRGB(251, 191, 36),
+    NeonRed    = Color3.fromRGB(244, 63, 94),
+    SwitchOff  = Color3.fromRGB(55, 60, 82),
+}
+
+local function addCorner(p, r)
+    local c = Instance.new("UICorner")
+    c.CornerRadius = UDim.new(0, r or 10)
+    c.Parent = p
+    return c
+end
+
+local function addStroke(p, col, th, trans)
+    local s = Instance.new("UIStroke")
+    s.Color = col or C.Stroke
+    s.Thickness = th or 1
+    s.Transparency = trans or 0
+    s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+    s.Parent = p
+    return s
+end
+
+local function addPad(p, t, b, l, r)
+    local pad = Instance.new("UIPadding")
+    pad.PaddingTop = UDim.new(0, t or 0)
+    pad.PaddingBottom = UDim.new(0, b or 0)
+    pad.PaddingLeft = UDim.new(0, l or 0)
+    pad.PaddingRight = UDim.new(0, r or 0)
+    pad.Parent = p
+    return pad
+end
+
+local function makeDraggable(handle, target)
+    local dragging, dragInput, dragStart, startPos
+    handle.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            dragStart = input.Position
+            startPos = target.Position
+            input.Changed:Connect(function()
+                if input.UserInputState == Enum.UserInputState.End then dragging = false end
+            end)
+        end
+    end)
+    handle.InputChanged:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+            dragInput = input
+        end
+    end)
+    trackConn(UserInputService.InputChanged:Connect(function(input)
+        if input == dragInput and dragging then
+            local d = input.Position - dragStart
+            target.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+        end
+    end))
+end
+
+-- ปุ่มลอยเปิด/ปิดเมนู
+local FloatBtn = Instance.new("TextButton")
+FloatBtn.Size = UDim2.new(0, 82, 0, 36)
+FloatBtn.Position = UDim2.new(0, 14, 0.22, 0)
+FloatBtn.BackgroundColor3 = C.Surface
+FloatBtn.Text = ""
+FloatBtn.AutoButtonColor = false
+FloatBtn.Parent = ScreenGui
+addCorner(FloatBtn, 18)
+local FloatStroke = addStroke(FloatBtn, C.NeonPink, 1.5, 0.15)
+makeDraggable(FloatBtn, FloatBtn)
+
+local FloatDot = Instance.new("Frame")
+FloatDot.Size = UDim2.new(0, 9, 0, 9)
+FloatDot.Position = UDim2.new(0, 12, 0.5, -4)
+FloatDot.BackgroundColor3 = C.SubText
+FloatDot.BorderSizePixel = 0
+FloatDot.Parent = FloatBtn
+addCorner(FloatDot, 5)
+
+local FloatTxt = Instance.new("TextLabel")
+FloatTxt.Size = UDim2.new(1, -26, 1, 0)
+FloatTxt.Position = UDim2.new(0, 24, 0, 0)
+FloatTxt.BackgroundTransparency = 1
+FloatTxt.Text = "TROLL"
+FloatTxt.TextColor3 = C.Text
+FloatTxt.Font = Enum.Font.GothamBold
+FloatTxt.TextSize = 12
+FloatTxt.TextXAlignment = Enum.TextXAlignment.Left
+FloatTxt.Parent = FloatBtn
+
+-- หน้าต่างหลัก
+local Main = Instance.new("Frame")
+Main.Size = UDim2.new(0, 364, 0, 412)
+Main.Position = UDim2.new(0.5, -182, 0.5, -206)
+Main.BackgroundColor3 = C.Bg
+Main.BorderSizePixel = 0
+Main.ClipsDescendants = true
+Main.Visible = true
+Main.Parent = ScreenGui
+addCorner(Main, 14)
+addStroke(Main, C.Stroke, 1.2, 0.2)
+
+local TopBar = Instance.new("Frame")
+TopBar.Size = UDim2.new(1, 0, 0, 2)
+TopBar.BackgroundColor3 = C.NeonPink
+TopBar.BorderSizePixel = 0
+TopBar.Parent = Main
+local Grad = Instance.new("UIGradient", TopBar)
+Grad.Color = ColorSequence.new({
+    ColorSequenceKeypoint.new(0, C.NeonViolet),
+    ColorSequenceKeypoint.new(0.5, C.NeonPink),
+    ColorSequenceKeypoint.new(1, C.NeonCyan),
+})
+
+local Header = Instance.new("Frame")
+Header.Size = UDim2.new(1, 0, 0, 40)
+Header.Position = UDim2.new(0, 0, 0, 2)
+Header.BackgroundColor3 = C.Header
+Header.BorderSizePixel = 0
+Header.Parent = Main
+makeDraggable(Header, Main)
+
+local TitleLbl = Instance.new("TextLabel")
+TitleLbl.Size = UDim2.new(1, -90, 0, 18)
+TitleLbl.Position = UDim2.new(0, 14, 0, 5)
+TitleLbl.BackgroundTransparency = 1
+TitleLbl.Text = "Universal Troll & Stealth Hub v4"
+TitleLbl.TextColor3 = C.Text
+TitleLbl.Font = Enum.Font.GothamBold
+TitleLbl.TextSize = 13
+TitleLbl.TextXAlignment = Enum.TextXAlignment.Left
+TitleLbl.Parent = Header
+
+local SubLbl = Instance.new("TextLabel")
+SubLbl.Size = UDim2.new(1, -90, 0, 14)
+SubLbl.Position = UDim2.new(0, 14, 0, 22)
+SubLbl.BackgroundTransparency = 1
+SubLbl.Text = "Mind Games • ทำให้งง + โผล่วับๆ + สลับทิศ"
+SubLbl.TextColor3 = C.SubText
+SubLbl.Font = Enum.Font.GothamMedium
+SubLbl.TextSize = 10
+SubLbl.TextXAlignment = Enum.TextXAlignment.Left
+SubLbl.Parent = Header
+
+local MinBtn = Instance.new("TextButton")
+MinBtn.Size = UDim2.new(0, 28, 0, 28)
+MinBtn.Position = UDim2.new(1, -38, 0.5, -14)
+MinBtn.BackgroundColor3 = C.SurfaceAlt
+MinBtn.Text = "–"
+MinBtn.TextColor3 = C.SubText
+MinBtn.Font = Enum.Font.GothamBold
+MinBtn.TextSize = 16
+MinBtn.Parent = Header
+addCorner(MinBtn, 8)
+
+FloatBtn.MouseButton1Click:Connect(function() Main.Visible = not Main.Visible end)
+MinBtn.MouseButton1Click:Connect(function() Main.Visible = false end)
+
+-- แถบสถานะ
+local StatusCard = Instance.new("Frame")
+StatusCard.Size = UDim2.new(1, -20, 0, 32)
+StatusCard.Position = UDim2.new(0, 10, 0, 48)
+StatusCard.BackgroundColor3 = C.Surface
+StatusCard.Parent = Main
+addCorner(StatusCard, 9)
+addStroke(StatusCard, C.Stroke, 1, 0.45)
+
+local StatusLbl = Instance.new("TextLabel")
+StatusLbl.Size = UDim2.new(1, -16, 1, 0)
+StatusLbl.Position = UDim2.new(0, 8, 0, 0)
+StatusLbl.BackgroundTransparency = 1
+StatusLbl.Text = "สถานะ: ปกติ | เป้าหมาย: ยังไม่ได้เลือก"
+StatusLbl.TextColor3 = C.NeonCyan
+StatusLbl.Font = Enum.Font.GothamBold
+StatusLbl.TextSize = 10
+StatusLbl.TextXAlignment = Enum.TextXAlignment.Left
+StatusLbl.TextTruncate = Enum.TextTruncate.AtEnd
+StatusLbl.Parent = StatusCard
+
+local function refreshStatus(extra)
+    local tName = State.SelectedPlayer or "ยังไม่ได้เลือก"
+    local invTxt = State.Invisible and "หายตัว:ON" or "หายตัว:OFF"
+    local specTxt = State.SpectateTarget and " | ส่อง:ON" or ""
+    local rndTxt = State.RandomTarget and " | สุ่มเป้า:ON" or ""
+    local chaosTxt = State.MindChaos and "งงจับทางไม่ได้:ON" or (State.PeekBlink and "โผล่วับๆ:ON" or nil)
+    local actTxt = chaosTxt
+        or (State.FollowMode ~= "NONE" and ("ตาม:" .. State.FollowMode))
+        or (State.FlingLoop and "กระแทกแรง:ON" or (State.SpinTroll and "ปั่น:ON" or (State.SpamJump and "กระโดด:ON" or "สแตนด์บาย")))
+    StatusLbl.Text = string.format(" %s%s%s | %s | เป้า: %s%s", invTxt, specTxt, rndTxt, actTxt, tName, extra and (" (" .. extra .. ")") or "")
+    local activeAny = State.Invisible or State.SpectateTarget or State.RandomTarget or State.MindChaos or State.PeekBlink or State.LockGaze or (State.FollowMode ~= "NONE") or State.FlingLoop or State.SpinTroll or State.SpamJump
+    FloatDot.BackgroundColor3 = activeAny and C.NeonViolet or C.SubText
+    FloatStroke.Color = State.Invisible and C.NeonCyan or C.NeonViolet
+end
+
+-- Tabs
+local TabBar = Instance.new("Frame")
+TabBar.Size = UDim2.new(1, -20, 0, 32)
+TabBar.Position = UDim2.new(0, 10, 0, 86)
+TabBar.BackgroundColor3 = C.Surface
+TabBar.Parent = Main
+addCorner(TabBar, 9)
+addStroke(TabBar, C.Stroke, 1, 0.5)
+
+local TabLayout = Instance.new("UIListLayout", TabBar)
+TabLayout.FillDirection = Enum.FillDirection.Horizontal
+TabLayout.Padding = UDim.new(0, 4)
+TabLayout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+TabLayout.VerticalAlignment = Enum.VerticalAlignment.Center
+
+local Body = Instance.new("Frame")
+Body.Size = UDim2.new(1, -20, 1, -130)
+Body.Position = UDim2.new(0, 10, 0, 124)
+Body.BackgroundTransparency = 1
+Body.Parent = Main
+
+local Pages, TabBtns = {}, {}
+local function createTab(id, title)
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.new(0.32, 0, 0, 24)
+    btn.BackgroundColor3 = C.Surface
+    btn.TextColor3 = C.SubText
+    btn.Font = Enum.Font.GothamBold
+    btn.TextSize = 11
+    btn.Text = title
+    btn.AutoButtonColor = false
+    btn.Parent = TabBar
+    addCorner(btn, 7)
+
+    local page = Instance.new("ScrollingFrame")
+    page.Size = UDim2.new(1, 0, 1, 0)
+    page.BackgroundTransparency = 1
+    page.BorderSizePixel = 0
+    page.ScrollBarThickness = 3
+    page.AutomaticCanvasSize = Enum.AutomaticSize.Y
+    page.CanvasSize = UDim2.new(0, 0, 0, 0)
+    page.Visible = false
+    page.Parent = Body
+    addPad(page, 2, 10, 1, 4)
+
+    local layout = Instance.new("UIListLayout", page)
+    layout.Padding = UDim.new(0, 7)
+    layout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+
+    Pages[id] = page
+    TabBtns[id] = btn
+    return page, btn
+end
+
+local function switchTab(id)
+    for k, p in pairs(Pages) do
+        local act = (k == id)
+        p.Visible = act
+        tweenObj(TabBtns[k], {
+            BackgroundColor3 = act and C.NeonViolet or C.Surface,
+            TextColor3 = act and Color3.new(1, 1, 1) or C.SubText,
+        }, 0.14)
+    end
+end
+
+local PageTroll   = createTab("Troll",   "แกล้งทำงง")
+local PagePlayers = createTab("Players", "รายชื่อคน")
+local PageTune    = createTab("Tune",    "ตั้งค่า")
+
+TabBtns.Troll.MouseButton1Click:Connect(function() switchTab("Troll") end)
+TabBtns.Players.MouseButton1Click:Connect(function() switchTab("Players") end)
+TabBtns.Tune.MouseButton1Click:Connect(function() switchTab("Tune") end)
+
+local function addSection(parent, txt)
+    local l = Instance.new("TextLabel")
+    l.Size = UDim2.new(1, -2, 0, 16)
+    l.BackgroundTransparency = 1
+    l.Text = txt
+    l.TextColor3 = C.SubText
+    l.Font = Enum.Font.GothamBold
+    l.TextSize = 10
+    l.TextXAlignment = Enum.TextXAlignment.Left
+    l.Parent = parent
+    return l
+end
+
+local function addSwitch(parent, title, sub, initVal, col, isHero, cb)
+    local card = Instance.new("TextButton")
+    card.Size = UDim2.new(1, -2, 0, isHero and 52 or 44)
+    card.BackgroundColor3 = isHero and C.SurfaceAlt or C.Surface
+    card.Text = ""
+    card.AutoButtonColor = false
+    card.Parent = parent
+    addCorner(card, 10)
+    local stStroke = addStroke(card, initVal and (col or C.NeonGreen) or C.Stroke, isHero and 1.2 or 1, initVal and 0.25 or 0.5)
+
+    local t1 = Instance.new("TextLabel")
+    t1.Size = UDim2.new(1, -72, 0, 18)
+    t1.Position = UDim2.new(0, 12, 0, isHero and 8 or 5)
+    t1.BackgroundTransparency = 1
+    t1.Text = title
+    t1.TextColor3 = C.Text
+    t1.Font = Enum.Font.GothamBold
+    t1.TextSize = isHero and 12 or 11
+    t1.TextXAlignment = Enum.TextXAlignment.Left
+    t1.TextTruncate = Enum.TextTruncate.AtEnd
+    t1.Parent = card
+
+    local t2 = Instance.new("TextLabel")
+    t2.Size = UDim2.new(1, -72, 0, 14)
+    t2.Position = UDim2.new(0, 12, 0, isHero and 27 or 23)
+    t2.BackgroundTransparency = 1
+    t2.Text = sub
+    t2.TextColor3 = C.SubText
+    t2.Font = Enum.Font.GothamMedium
+    t2.TextSize = 10
+    t2.TextXAlignment = Enum.TextXAlignment.Left
+    t2.TextTruncate = Enum.TextTruncate.AtEnd
+    t2.Parent = card
+
+    local pill = Instance.new("Frame")
+    pill.Size = UDim2.new(0, 44, 0, 24)
+    pill.Position = UDim2.new(1, -56, 0.5, -12)
+    pill.BackgroundColor3 = initVal and (col or C.NeonGreen) or C.SwitchOff
+    pill.BorderSizePixel = 0
+    pill.Parent = card
+    addCorner(pill, 12)
+
+    local knob = Instance.new("Frame")
+    knob.Size = UDim2.new(0, 18, 0, 18)
+    knob.Position = initVal and UDim2.new(1, -21, 0.5, -9) or UDim2.new(0, 3, 0.5, -9)
+    knob.BackgroundColor3 = Color3.new(1, 1, 1)
+    knob.BorderSizePixel = 0
+    knob.Parent = pill
+    addCorner(knob, 9)
+
+    local st = initVal
+    local function setState(nv, silent)
+        st = nv
+        local cAct = col or C.NeonGreen
+        tweenObj(pill, { BackgroundColor3 = st and cAct or C.SwitchOff }, 0.15)
+        tweenObj(knob, { Position = st and UDim2.new(1, -21, 0.5, -9) or UDim2.new(0, 3, 0.5, -9) }, 0.15)
+        tweenObj(stStroke, { Color = st and cAct or C.Stroke, Transparency = st and 0.2 or 0.5 }, 0.15)
+        if not silent and cb then cb(st) end
+    end
+
+    card.MouseButton1Click:Connect(function() setState(not st, false) end)
+    return card, setState
+end
+
+local function addStepper(parent, title, initVal, step, minV, maxV, suffix, cb)
+    local row = Instance.new("Frame")
+    row.Size = UDim2.new(1, -2, 0, 36)
+    row.BackgroundColor3 = C.Surface
+    row.Parent = parent
+    addCorner(row, 9)
+    addStroke(row, C.Stroke, 1, 0.5)
+
+    local val = initVal
+    local lbl = Instance.new("TextLabel")
+    lbl.Size = UDim2.new(0.56, 0, 1, 0)
+    lbl.Position = UDim2.new(0, 12, 0, 0)
+    lbl.BackgroundTransparency = 1
+    lbl.TextColor3 = C.Text
+    lbl.Font = Enum.Font.GothamMedium
+    lbl.TextSize = 11
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.Text = title
+    lbl.Parent = row
+
+    local badge = Instance.new("TextLabel")
+    badge.Size = UDim2.new(0, 52, 0, 22)
+    badge.Position = UDim2.new(1, -124, 0.5, -11)
+    badge.BackgroundColor3 = C.Bg
+    badge.TextColor3 = C.NeonCyan
+    badge.Font = Enum.Font.GothamBold
+    badge.TextSize = 11
+    badge.Parent = row
+    addCorner(badge, 6)
+
+    local function setV(nv)
+        val = math.clamp(math.floor(nv * 100 + 0.5) / 100, minV, maxV)
+        badge.Text = string.format("%.1f", val) .. (suffix or "")
+        if cb then cb(val) end
+    end
+
+    local m = Instance.new("TextButton")
+    m.Size = UDim2.new(0, 28, 0, 24)
+    m.Position = UDim2.new(1, -66, 0.5, -12)
+    m.BackgroundColor3 = C.SurfaceAlt
+    m.Text = "-"
+    m.TextColor3 = C.Text
+    m.Font = Enum.Font.GothamBold
+    m.TextSize = 14
+    m.Parent = row
+    addCorner(m, 6)
+
+    local p = Instance.new("TextButton")
+    p.Size = UDim2.new(0, 28, 0, 24)
+    p.Position = UDim2.new(1, -34, 0.5, -12)
+    p.BackgroundColor3 = C.SurfaceAlt
+    p.Text = "+"
+    p.TextColor3 = C.Text
+    p.Font = Enum.Font.GothamBold
+    p.TextSize = 14
+    p.Parent = row
+    addCorner(p, 6)
+
+    m.MouseButton1Click:Connect(function() setV(val - step) end)
+    p.MouseButton1Click:Connect(function() setV(val + step) end)
+    setV(initVal)
+    return setV
+end
+
+-- ================= TAB 1: แกล้งทำงง =================
+addSection(PageTroll, "โหมดล่องหน / ส่องเป้าหมาย")
+addSwitch(
+    PageTroll,
+    "หายตัว (Stealth Mode)",
+    "ซ่อนตัวละครและป้ายชื่อ เหมาะแอบโผล่ทำให้งง",
+    false,
+    C.NeonCyan,
+    true,
+    function(on)
+        State.Invisible = on
+        applyInvisibility(on)
+        refreshStatus()
+    end
+)
+
+addSwitch(
+    PageTroll,
+    "แอบส่องกล้องตามเป้าหมาย",
+    "สลับมุมกล้องไปดูผู้เล่นเป้าหมายแบบเรียลไทม์",
+    false,
+    C.NeonViolet,
+    false,
+    function(on)
+        State.SpectateTarget = on
+        syncCameraSubject()
+        refreshStatus(on and (State.SelectedPlayer and "ส่องเป้า" or "เลือกเป้าก่อน") or "คืนกล้อง")
+    end
+)
+
+addSection(PageTroll, "ทำให้งง & จับทางไม่ได้")
+addSwitch(
+    PageTroll,
+    "โผล่วับๆ แวมๆ (Peek-a-Boo)",
+    "แว็บโผล่จ่อใกล้เป้าแป๊บนึงแล้วถอย/หายสลับจังหวะ",
+    false,
+    C.NeonViolet,
+    true,
+    function(on)
+        State.PeekBlink = on
+        refreshStatus()
+    end
+)
+
+addSwitch(
+    PageTroll,
+    "ปั่นให้งงจับทางไม่ได้ (Mind Chaos)",
+    "สลับซ้าย-ขวา/หน้า-หลัง + โผล่วับๆ + หมุน/กระโดด",
+    false,
+    C.NeonPink,
+    false,
+    function(on)
+        State.MindChaos = on
+        refreshStatus()
+    end
+)
+
+addSwitch(
+    PageTroll,
+    "จ้องไม่วางตา (Lock Gaze)",
+    "หันหน้าเข้าหาเป้าหมายตลอดเวลาแม้ตอนเป้าเดินหนี",
+    false,
+    C.NeonCyan,
+    false,
+    function(on)
+        State.LockGaze = on
+        refreshStatus()
+    end
+)
+
+addSection(PageTroll, "ตามติด & กระแทกเป้าหมาย")
+local ModeGrid = Instance.new("Frame")
+ModeGrid.Size = UDim2.new(1, -2, 0, 104)
+ModeGrid.BackgroundTransparency = 1
+ModeGrid.Parent = PageTroll
+
+local function makeModeBtn(txt, xScale, yPos, wScale, col)
+    local b = Instance.new("TextButton")
+    b.Size = UDim2.new(wScale, -3, 0, 30)
+    b.Position = UDim2.new(xScale, 0, 0, yPos)
+    b.BackgroundColor3 = C.SurfaceAlt
+    b.TextColor3 = col or C.Text
+    b.Font = Enum.Font.GothamBold
+    b.TextSize = 10
+    b.Text = txt
+    b.AutoButtonColor = false
+    b.Parent = ModeGrid
+    addCorner(b, 8)
+    addStroke(b, C.Stroke, 1, 0.45)
+    return b
+end
+
+local BtnShadow = makeModeBtn("เงาตามตัว", 0, 0, 0.333, C.NeonCyan)
+local BtnZigzag = makeModeBtn("โคจรสลับทิศ", 0.333, 0, 0.333, C.NeonViolet)
+local BtnCreep  = makeModeBtn("จ้องหน้าประชิด", 0.666, 0, 0.334, C.NeonPink)
+local BtnAbove  = makeModeBtn("ลอยบนหัว", 0, 36, 0.5, C.NeonAmber)
+local BtnStopF  = makeModeBtn("หยุดแกล้งทั้งหมด", 0.5, 36, 0.5, C.SubText)
+local BtnTPOnce = makeModeBtn("วาร์ปไปหาทันที", 0, 72, 0.5, C.NeonGreen)
+local BtnBump   = makeModeBtn("กระแทกแรง 1 ที", 0.5, 72, 0.5, C.NeonRed)
+
+local function setFollowMode(m)
+    State.FollowMode = (m == "NONE" or State.FollowMode == m) and "NONE" or m
+    BtnShadow.BackgroundColor3 = (State.FollowMode == "SHADOW") and C.NeonCyan or C.SurfaceAlt
+    BtnShadow.TextColor3     = (State.FollowMode == "SHADOW") and C.Bg or C.NeonCyan
+
+    BtnZigzag.BackgroundColor3 = (State.FollowMode == "ZIGZAG") and C.NeonViolet or C.SurfaceAlt
+    BtnZigzag.TextColor3     = (State.FollowMode == "ZIGZAG") and Color3.new(1,1,1) or C.NeonViolet
+
+    BtnCreep.BackgroundColor3  = (State.FollowMode == "CREEP") and C.NeonPink or C.SurfaceAlt
+    BtnCreep.TextColor3      = (State.FollowMode == "CREEP") and Color3.new(1,1,1) or C.NeonPink
+
+    BtnAbove.BackgroundColor3  = (State.FollowMode == "ABOVE") and C.NeonAmber or C.SurfaceAlt
+    BtnAbove.TextColor3      = (State.FollowMode == "ABOVE") and C.Bg or C.NeonAmber
+    refreshStatus()
+end
+
+BtnShadow.MouseButton1Click:Connect(function() setFollowMode("SHADOW") end)
+BtnZigzag.MouseButton1Click:Connect(function() setFollowMode("ZIGZAG") end)
+BtnCreep.MouseButton1Click:Connect(function() setFollowMode("CREEP") end)
+BtnAbove.MouseButton1Click:Connect(function() setFollowMode("ABOVE") end)
+BtnStopF.MouseButton1Click:Connect(function()
+    setFollowMode("NONE")
+    State.PeekBlink = false
+    State.MindChaos = false
+    State.LockGaze = false
+    State.FlingLoop = false
+    State.SpinTroll = false
+    State.SpamJump = false
+    State.BlitzSideSwap = false
+    State.RandomTarget = false
+    refreshStatus("หยุดโหมดแกล้ง")
+end)
+
+BtnTPOnce.MouseButton1Click:Connect(function()
+    if teleportToTarget(Vector3.new(0, 0, State.FollowDist)) then
+        refreshStatus("วาร์ปแล้ว")
+    else
+        refreshStatus("เลือกคนในแท็บรายชื่อก่อน")
+    end
+end)
+
+BtnBump.MouseButton1Click:Connect(function()
+    if bumpOrFlingTarget() then
+        refreshStatus("กระแทกแรงแล้ว")
+    else
+        refreshStatus("เลือกคนในแท็บรายชื่อก่อน")
+    end
+end)
+
+addSwitch(
+    PageTroll,
+    "กระแทกแรงซ้ำอัตโนมัติ (Heavy Fling)",
+    "พุ่งชนพร้อมแรงเหวี่ยง/หมุนจัดเต็มต่อเนื่อง",
+    false,
+    C.NeonRed,
+    false,
+    function(on)
+        State.FlingLoop = on
+        refreshStatus()
+    end
+)
+
+addSwitch(
+    PageTroll,
+    "สุ่มเปลี่ยนเป้าหมายแกล้งเรื่อยๆ",
+    "ไล่สลับแกล้งผู้เล่นคนอื่นๆ ในเซิร์ฟอัตโนมัติ",
+    false,
+    C.NeonGreen,
+    false,
+    function(on)
+        State.RandomTarget = on
+        refreshStatus()
+    end
+)
+
+-- ================= TAB 2: รายชื่อคนในเซิร์ฟ =================
+addSection(PagePlayers, "ค้นหาและเลือกผู้เล่นเป้าหมายในเซิร์ฟเวอร์")
+
+local SearchBox = Instance.new("TextBox")
+SearchBox.Size = UDim2.new(1, -2, 0, 28)
+SearchBox.BackgroundColor3 = C.Surface
+SearchBox.TextColor3 = C.Text
+SearchBox.PlaceholderText = "พิมพ์ชื่อเพื่อกรองรายชื่อ..."
+SearchBox.PlaceholderColor3 = C.SubText
+SearchBox.Text = ""
+SearchBox.Font = Enum.Font.GothamMedium
+SearchBox.TextSize = 11
+SearchBox.ClearTextOnFocus = false
+SearchBox.Parent = PagePlayers
+addCorner(SearchBox, 8)
+addStroke(SearchBox, C.Stroke, 1, 0.45)
+
+local RefreshBtn = Instance.new("TextButton")
+RefreshBtn.Size = UDim2.new(1, -2, 0, 28)
+RefreshBtn.BackgroundColor3 = C.SurfaceAlt
+RefreshBtn.TextColor3 = C.NeonCyan
+RefreshBtn.Font = Enum.Font.GothamBold
+RefreshBtn.TextSize = 11
+RefreshBtn.Text = "รีเฟรชรายชื่อผู้เล่น"
+RefreshBtn.Parent = PagePlayers
+addCorner(RefreshBtn, 8)
+addStroke(RefreshBtn, C.NeonCyan, 1, 0.4)
+
+local PlayerListFrame = Instance.new("Frame")
+PlayerListFrame.Size = UDim2.new(1, -2, 0, 170)
+PlayerListFrame.BackgroundTransparency = 1
+PlayerListFrame.Parent = PagePlayers
+
+local PListLayout = Instance.new("UIListLayout", PlayerListFrame)
+PListLayout.Padding = UDim.new(0, 5)
+PListLayout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+
+local function rebuildPlayerList()
+    for _, ch in ipairs(PlayerListFrame:GetChildren()) do
+        if ch:IsA("TextButton") then ch:Destroy() end
+    end
+    local q = string.lower(State.PlayerFilter or "")
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LocalPlayer then
+            local disp = plr.DisplayName .. " (@" .. plr.Name .. ")"
+            if q == "" or string.find(string.lower(disp), q, 1, true) then
+                local isSel = (State.SelectedPlayer == plr.Name)
+                local row = Instance.new("TextButton")
+                row.Size = UDim2.new(1, 0, 0, 30)
+                row.BackgroundColor3 = isSel and C.NeonViolet or C.Surface
+                row.TextColor3 = isSel and Color3.new(1, 1, 1) or C.Text
+                row.Font = Enum.Font.GothamBold
+                row.TextSize = 11
+                row.Text = (isSel and "★ " or "") .. disp
+                row.TextTruncate = Enum.TextTruncate.AtEnd
+                row.Parent = PlayerListFrame
+                addCorner(row, 8)
+                addStroke(row, isSel and C.NeonViolet or C.Stroke, 1, 0.45)
+
+                row.MouseButton1Click:Connect(function()
+                    State.SelectedPlayer = plr.Name
+                    rebuildPlayerList()
+                    syncCameraSubject()
+                    refreshStatus("เลือก " .. plr.Name)
+                end)
+            end
+        end
+    end
+end
+
+SearchBox:GetPropertyChangedSignal("Text"):Connect(function()
+    State.PlayerFilter = SearchBox.Text
+    rebuildPlayerList()
+end)
+
+RefreshBtn.MouseButton1Click:Connect(rebuildPlayerList)
+trackConn(Players.PlayerAdded:Connect(rebuildPlayerList))
+trackConn(Players.PlayerRemoving:Connect(function(plr)
+    if State.SelectedPlayer == plr.Name then
+        State.SelectedPlayer = nil
+        State.FollowMode = "NONE"
+        State.FlingLoop = false
+        State.SpectateTarget = false
+        syncCameraSubject()
+    end
+    rebuildPlayerList()
+    refreshStatus()
+end))
+
+-- ================= TAB 3: ตั้งค่า =================
+addSection(PageTune, "ปรับระยะ & ความแรงแกล้ง")
+addStepper(PageTune, "ระยะเกาะ/โผล่จ่อ", State.FollowDist, 0.5, 1.0, 20.0, "m", function(v)
+    State.FollowDist = v
+end)
+addStepper(PageTune, "รัศมีวงโคจร/สลับทิศ", State.OrbitRadius, 0.5, 2.0, 25.0, "m", function(v)
+    State.OrbitRadius = v
+end)
+addStepper(PageTune, "ความเร็วโคจร/สลับทิศ", State.OrbitSpeed, 0.5, 1.0, 25.0, "", function(v)
+    State.OrbitSpeed = v
+end)
+addStepper(PageTune, "แรงพุ่งชน/กระแทก", State.FlingPower, 15, 30, 320, "", function(v)
+    State.FlingPower = v
+end)
+
+addSection(PageTune, "ระบบเสริม")
+addSwitch(PageTune, "โหมดเหวี่ยงแรงจัดเต็ม (+45%)", "เพิ่มแรงดีดและแรงหมุนตอนกระแทกเป้าหมาย", State.HeavyFling, C.NeonRed, false, function(on)
+    State.HeavyFling = on
+end)
+addSwitch(PageTune, "เดินทะลุสิ่งของตอนหายตัว", "ปิดการชนของชิ้นส่วนตอนเปิดหายตัว", State.KeepCollision, C.NeonCyan, false, function(on)
+    State.KeepCollision = on
+    if State.Invisible then applyInvisibility(true) end
+end)
+addSwitch(PageTune, "Anti-AFK กันหลุด", "กันหลุดเมื่อปล่อยทิ้งไว้ในเซิร์ฟ", State.AntiAFK, C.NeonGreen, false, function(on)
+    State.AntiAFK = on
+end)
+
+-- ================= LOOPS =================
+trackConn(RunService.Heartbeat:Connect(function(dt)
+    if _G.__TrollHub_RunId ~= MY_RUN_ID then return end
+
+    if State.Invisible then
+        local char = LocalPlayer.Character
+        if char then
+            local parts = getCharParts(char)
+            for _, p in ipairs(parts) do
+                if p.LocalTransparencyModifier < 0.98 then
+                    p.LocalTransparencyModifier = 1
+                end
+            end
+        end
+    end
+
+    local char = LocalPlayer.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if not (hrp and hrp:IsA("BasePart")) then return end
+
+    local target = findTargetPlayer()
+    local tHRP = getTargetHRP(target)
+
+    if tHRP and State.FollowMode ~= "NONE" then
+        if State.FollowMode == "SHADOW" then
+            local side = math.sin(os.clock() * 2.5) * 2.2
+            local goal = (tHRP.CFrame * CFrame.new(side, 0, math.max(State.FollowDist, 2.5))).Position
+            hrp.AssemblyLinearVelocity = Vector3.zero
+            hrp.CFrame = CFrame.lookAt(goal, tHRP.Position)
+        elseif State.FollowMode == "ZIGZAG" then
+            ZigzagPhase = ZigzagPhase + dt * State.OrbitSpeed
+            local sideX = math.sin(ZigzagPhase * 1.7) * State.OrbitRadius
+            local depthZ = math.cos(ZigzagPhase) * (State.OrbitRadius * 0.65)
+            local goal = tHRP.Position + Vector3.new(sideX, 0.3, depthZ)
+            hrp.AssemblyLinearVelocity = Vector3.zero
+            hrp.CFrame = CFrame.lookAt(goal, tHRP.Position)
+        elseif State.FollowMode == "CREEP" then
+            local frontPos = (tHRP.CFrame * CFrame.new(0, 0, -math.clamp(State.FollowDist, 1.5, 4.5))).Position
+            hrp.AssemblyLinearVelocity = Vector3.zero
+            hrp.CFrame = CFrame.lookAt(frontPos, tHRP.Position)
+        elseif State.FollowMode == "ABOVE" then
+            hrp.AssemblyLinearVelocity = Vector3.zero
+            hrp.CFrame = CFrame.new(tHRP.Position + Vector3.new(0, State.FollowDist + 2.5, 0), tHRP.Position)
+        end
+    elseif tHRP and State.LockGaze then
+        hrp.CFrame = CFrame.lookAt(hrp.Position, Vector3.new(tHRP.Position.X, hrp.Position.Y, tHRP.Position.Z))
+    end
+
+    if State.SpinTroll or (State.MindChaos and math.sin(os.clock() * 6) > 0.4) then
+        hrp.CFrame = hrp.CFrame * CFrame.Angles(0, dt * 34, 0)
+    end
+
+    if (State.SpamJump or (State.MindChaos and math.cos(os.clock() * 5) > 0.7)) and hum and hum.FloorMaterial ~= Enum.Material.Air then
+        hum.Jump = true
+    end
+end))
+
+task.spawn(function()
+    while _G.__TrollHub_RunId == MY_RUN_ID do
+        if State.PeekBlink or State.MindChaos then
+            local target = findTargetPlayer()
+            local tHRP = getTargetHRP(target)
+            local hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+            if tHRP and hrp and hrp:IsA("BasePart") then
+                PeekVisiblePhase = not PeekVisiblePhase
+                if PeekVisiblePhase then
+                    local sides = { Vector3.new(0, 0, -2.5), Vector3.new(0, 0, 2.5), Vector3.new(-2.6, 0, 0), Vector3.new(2.6, 0, 0) }
+                    local off = sides[math.random(1, #sides)]
+                    local pos = (tHRP.CFrame * CFrame.new(off)).Position
+                    hrp.AssemblyLinearVelocity = Vector3.zero
+                    hrp.CFrame = CFrame.lookAt(pos, tHRP.Position)
+                else
+                    local away = (tHRP.CFrame * CFrame.new(math.random(-8, 8), 1.5, State.FollowDist + 5.5)).Position
+                    hrp.AssemblyLinearVelocity = Vector3.zero
+                    hrp.CFrame = CFrame.lookAt(away, tHRP.Position)
+                end
+            end
+            task.wait(State.MindChaos and 0.45 or 0.75)
+        else
+            task.wait(0.25)
+        end
+    end
+end)
+
+task.spawn(function()
+    while _G.__TrollHub_RunId == MY_RUN_ID do
+        if State.FlingLoop then
+            pcall(bumpOrFlingTarget)
+            task.wait(0.28)
+        else
+            task.wait(0.20)
+        end
+    end
+end)
+
+task.spawn(function()
+    while _G.__TrollHub_RunId == MY_RUN_ID do
+        if State.RandomTarget then
+            local pool = {}
+            for _, plr in ipairs(Players:GetPlayers()) do
+                if plr ~= LocalPlayer and plr.Character and plr.Character:FindFirstChild("HumanoidRootPart") then
+                    table.insert(pool, plr.Name)
+                end
+            end
+            if #pool > 0 then
+                State.SelectedPlayer = pool[math.random(1, #pool)]
+                syncCameraSubject()
+                refreshStatus("สุ่มเป้า")
+            end
+            task.wait(2.8)
+        else
+            task.wait(0.35)
+        end
+    end
+end)
+
+trackConn(LocalPlayer.CharacterAdded:Connect(function()
+    task.wait(0.4)
+    if State.Invisible then
+        applyInvisibility(true)
+    end
+    syncCameraSubject()
+end))
+
+switchTab("Troll")
+rebuildPlayerList()
+refreshStatus()
