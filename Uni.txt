@@ -1,0 +1,288 @@
+-- Universal Map Scanner & Remote Spy (Delta Mobile Safe)
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local UserInputService = game:GetService("UserInputService")
+local MarketplaceService = game:GetService("MarketplaceService")
+
+local LocalPlayer = Players.LocalPlayer
+
+if _G.__UniSpyRestore then
+    pcall(_G.__UniSpyRestore)
+    _G.__UniSpyRestore = nil
+end
+
+local Logs = {}
+local SpyEnabled = true
+local IgnoreSub = { "ping", "fps", "afk", "mouse", "camera", "step", "tick", "heartbeat", "anim", "chat" }
+
+local function isIgnored(name)
+    local ln = string.lower(name)
+    for _, w in ipairs(IgnoreSub) do
+        if string.find(ln, w, 1, true) then return true end
+    end
+    return false
+end
+
+local function ser(v, d)
+    d = d or 0
+    local t = typeof(v)
+    if t == "string" then
+        return string.format("%q", #v > 50 and (v:sub(1, 50) .. "...") or v)
+    elseif t == "number" or t == "boolean" or t == "nil" then
+        return tostring(v)
+    elseif t == "Instance" then
+        return v.Name
+    elseif t == "Vector3" then
+        return string.format("V3(%.1f,%.1f,%.1f)", v.X, v.Y, v.Z)
+    elseif t == "CFrame" then
+        return string.format("CF(%.1f,%.1f,%.1f)", v.X, v.Y, v.Z)
+    elseif t == "table" then
+        if d >= 2 then return "{...}" end
+        local p, c = {}, 0
+        for k, val in pairs(v) do
+            c = c + 1
+            if c > 8 then table.insert(p, "..."); break end
+            local ks = (type(k) == "number") and "" or (tostring(k) .. "=")
+            table.insert(p, ks .. ser(val, d + 1))
+        end
+        return "{" .. table.concat(p, ", ") .. "}"
+    end
+    return tostring(v)
+end
+
+local function fmtPack(pk)
+    local out = {}
+    for i = 1, pk.n do table.insert(out, ser(pk[i], 0)) end
+    return table.concat(out, ", ")
+end
+
+-- ================= GUI (ขึ้นทันทีไม่รอโหลด) =================
+local function safeParent(gui)
+    local list = {}
+    pcall(function() if gethui then table.insert(list, gethui()) end end)
+    pcall(function() table.insert(list, game:GetService("CoreGui")) end)
+    pcall(function() table.insert(list, LocalPlayer:FindFirstChildOfClass("PlayerGui") or LocalPlayer:WaitForChild("PlayerGui", 5)) end)
+    for _, p in ipairs(list) do
+        pcall(function()
+            local old = p:FindFirstChild("UniSpy_Delta")
+            if old then old:Destroy() end
+        end)
+    end
+    for _, p in ipairs(list) do
+        local ok = pcall(function() gui.Parent = p end)
+        if ok and gui.Parent == p then return true end
+    end
+    return false
+end
+
+local SG = Instance.new("ScreenGui")
+SG.Name = "UniSpy_Delta"
+SG.ResetOnSpawn = false
+SG.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+SG.DisplayOrder = 9999
+safeParent(SG)
+
+local function corner(p, r)
+    local u = Instance.new("UICorner")
+    u.CornerRadius = UDim.new(0, r or 8)
+    u.Parent = p
+end
+
+local function makeDrag(handle, target)
+    local drag, dInp, dStart, sPos
+    handle.InputBegan:Connect(function(inp)
+        if inp.UserInputType == Enum.UserInputType.MouseButton1 or inp.UserInputType == Enum.UserInputType.Touch then
+            drag = true; dStart = inp.Position; sPos = target.Position
+            inp.Changed:Connect(function() if inp.UserInputState == Enum.UserInputState.End then drag = false end end)
+        end
+    end)
+    handle.InputChanged:Connect(function(inp)
+        if inp.UserInputType == Enum.UserInputType.MouseMovement or inp.UserInputType == Enum.UserInputType.Touch then dInp = inp end
+    end)
+    UserInputService.InputChanged:Connect(function(inp)
+        if inp == dInp and drag then
+            local d = inp.Position - dStart
+            target.Position = UDim2.new(sPos.X.Scale, sPos.X.Offset + d.X, sPos.Y.Scale, sPos.Y.Offset + d.Y)
+        end
+    end)
+end
+
+local HideBtn = Instance.new("TextButton")
+HideBtn.Size = UDim2.new(0, 46, 0, 46)
+HideBtn.Position = UDim2.new(0, 14, 0.3, 0)
+HideBtn.BackgroundColor3 = Color3.fromRGB(28, 34, 52)
+HideBtn.TextColor3 = Color3.new(1, 1, 1)
+HideBtn.Font = Enum.Font.GothamBold
+HideBtn.TextSize = 11
+HideBtn.Text = "SPY"
+HideBtn.Parent = SG
+corner(HideBtn, 23)
+makeDrag(HideBtn, HideBtn)
+
+local Main = Instance.new("Frame")
+Main.Size = UDim2.new(0, 340, 0, 275)
+Main.Position = UDim2.new(0.5, -170, 0.5, -137)
+Main.BackgroundColor3 = Color3.fromRGB(16, 19, 28)
+Main.BorderSizePixel = 0
+Main.Parent = SG
+corner(Main, 10)
+
+local Header = Instance.new("Frame")
+Header.Size = UDim2.new(1, 0, 0, 32)
+Header.BackgroundColor3 = Color3.fromRGB(26, 31, 45)
+Header.BorderSizePixel = 0
+Header.Parent = Main
+corner(Header, 10)
+makeDrag(Header, Main)
+
+local Title = Instance.new("TextLabel")
+Title.Size = UDim2.new(1, -34, 1, 0)
+Title.Position = UDim2.new(0, 10, 0, 0)
+Title.BackgroundTransparency = 1
+Title.Text = "Map Scanner & Spy (พร้อมดัก)"
+Title.TextColor3 = Color3.fromRGB(240, 244, 255)
+Title.Font = Enum.Font.GothamBold
+Title.TextSize = 11
+Title.TextXAlignment = Enum.TextXAlignment.Left
+Title.Parent = Header
+
+local CloseBtn = Instance.new("TextButton")
+CloseBtn.Size = UDim2.new(0, 28, 0, 28)
+CloseBtn.Position = UDim2.new(1, -30, 0, 2)
+CloseBtn.BackgroundTransparency = 1
+CloseBtn.Text = "X"
+CloseBtn.TextColor3 = Color3.fromRGB(170, 180, 200)
+CloseBtn.Font = Enum.Font.GothamBold
+CloseBtn.TextSize = 13
+CloseBtn.Parent = Header
+
+HideBtn.MouseButton1Click:Connect(function() Main.Visible = not Main.Visible end)
+CloseBtn.MouseButton1Click:Connect(function() Main.Visible = false end)
+
+local Row = Instance.new("Frame")
+Row.Size = UDim2.new(1, -12, 0, 28)
+Row.Position = UDim2.new(0, 6, 0, 38)
+Row.BackgroundTransparency = 1
+Row.Parent = Main
+local rl = Instance.new("UIListLayout", Row)
+rl.FillDirection = Enum.FillDirection.Horizontal
+rl.Padding = UDim.new(0, 4)
+
+local function mkBtn(txt, w, col)
+    local b = Instance.new("TextButton")
+    b.Size = UDim2.new(w, -3, 1, 0)
+    b.BackgroundColor3 = col
+    b.TextColor3 = Color3.new(1, 1, 1)
+    b.Font = Enum.Font.GothamBold
+    b.TextSize = 10
+    b.Text = txt
+    b.Parent = Row
+    corner(b, 6)
+    return b
+end
+
+local ScanBtn = mkBtn("สแกนแมพ", 0.27, Color3.fromRGB(130, 82, 220))
+local CopyBtn = mkBtn("คัดลอกผล", 0.28, Color3.fromRGB(59, 130, 246))
+local TogBtn  = mkBtn("ดัก: ON",  0.24, Color3.fromRGB(34, 165, 95))
+local ClrBtn  = mkBtn("ล้าง",     0.21, Color3.fromRGB(200, 65, 75))
+
+local Scroll = Instance.new("ScrollingFrame")
+Scroll.Size = UDim2.new(1, -12, 1, -78)
+Scroll.Position = UDim2.new(0, 6, 0, 72)
+Scroll.BackgroundColor3 = Color3.fromRGB(20, 24, 36)
+Scroll.BorderSizePixel = 0
+Scroll.ScrollBarThickness = 4
+Scroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+Scroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+Scroll.Parent = Main
+corner(Scroll, 6)
+
+local Box = Instance.new("TextLabel")
+Box.Size = UDim2.new(1, -10, 0, 0)
+Box.Position = UDim2.new(0, 5, 0, 5)
+Box.AutomaticSize = Enum.AutomaticSize.Y
+Box.BackgroundTransparency = 1
+Box.TextColor3 = Color3.fromRGB(220, 232, 255)
+Box.Font = Enum.Font.Code
+Box.TextSize = 10
+Box.TextWrapped = true
+Box.TextXAlignment = Enum.TextXAlignment.Left
+Box.TextYAlignment = Enum.TextYAlignment.Top
+Box.Text = "-- กด [สแกนแมพ] แล้วลองกดเล่น/ตีมอน/รับของ/สุ่ม 1 รอบ จากนั้นกด [คัดลอกผล] --"
+Box.Parent = Scroll
+
+local function addLog(line)
+    if #Logs >= 100 then table.remove(Logs, 1) end
+    table.insert(Logs, line)
+    Box.Text = table.concat(Logs, "\n")
+end
+
+ScanBtn.MouseButton1Click:Connect(function()
+    task.spawn(function()
+        local mapName = "Unknown"
+        pcall(function()
+            mapName = MarketplaceService:GetProductInfo(game.PlaceId).Name
+        end)
+        addLog(string.format("[MAP] %s | PlaceId=%d", mapName, game.PlaceId))
+
+        local remotes = {}
+        for _, obj in ipairs(ReplicatedStorage:GetDescendants()) do
+            if obj:IsA("RemoteEvent") or obj:IsA("RemoteFunction") then
+                local tag = obj:IsA("RemoteEvent") and "RE" or "RF"
+                table.insert(remotes, string.format("[%s] %s", tag, obj:GetFullName():gsub("^ReplicatedStorage%.", "")))
+            end
+        end
+        addLog("[REMOTES] พบทั้งหมด " .. #remotes .. " ตัว:")
+        for i = 1, math.min(#remotes, 60) do
+            addLog("  " .. remotes[i])
+        end
+        Title.Text = "สแกนเสร็จแล้ว (" .. #remotes .. " Remotes)"
+    end)
+end)
+
+CopyBtn.MouseButton1Click:Connect(function()
+    local txt = table.concat(Logs, "\n")
+    if txt == "" then return end
+    pcall(function()
+        if setclipboard then setclipboard(txt) elseif toclipboard then toclipboard(txt) end
+    end)
+    Title.Text = "คัดลอกแล้ว (" .. #Logs .. " บรรทัด) ส่งมาได้เลย"
+end)
+
+TogBtn.MouseButton1Click:Connect(function()
+    SpyEnabled = not SpyEnabled
+    TogBtn.Text = SpyEnabled and "ดัก: ON" or "ดัก: OFF"
+    TogBtn.BackgroundColor3 = SpyEnabled and Color3.fromRGB(34, 165, 95) or Color3.fromRGB(90, 96, 115)
+end)
+
+ClrBtn.MouseButton1Click:Connect(function()
+    Logs = {}
+    Box.Text = "-- ล้างแล้ว --"
+end)
+
+-- ดักคำสั่งขาออกทุก Remote ในเกม (ปลอดภัยไม่ทำให้ปุ่มค้าง)
+local oldNC
+if hookmetamethod and getnamecallmethod and checkcaller then
+    local wrap = newcclosure or function(f) return f end
+    local ok = pcall(function()
+        oldNC = hookmetamethod(game, "__namecall", wrap(function(self, ...)
+            if SpyEnabled and not checkcaller() then
+                local m = getnamecallmethod()
+                if m == "FireServer" or m == "InvokeServer" then
+                    if typeof(self) == "Instance" and not isIgnored(self.Name) then
+                        local pk = table.pack(...)
+                        task.defer(function()
+                            addLog(string.format("[OUT] %s:%s(%s)", self.Name, m, fmtPack(pk)))
+                        end)
+                    end
+                end
+            end
+            return oldNC(self, ...)
+        end))
+    end)
+    if ok and oldNC then
+        _G.__UniSpyRestore = function()
+            pcall(hookmetamethod, game, "__namecall", oldNC)
+        end
+    end
+end
