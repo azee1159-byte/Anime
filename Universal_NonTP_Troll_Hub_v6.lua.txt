@@ -1,0 +1,1165 @@
+-- Universal Non-TP Troll Hub v6 — POLTERGEIST, HAT DRONE & WEIRD POSE (Delta Mobile Friendly)
+-- แกล้งแบบ "ไม่ต้องเอาตัวเราวาร์ปไปมา" — ตัวจริงยืนเนียนอยู่ห่างๆ แล้วให้ของในแมพ/หมวก/ระบบแมพไปป่วนแทน
+-- ฟีเจอร์หลัก:
+--   1. Telekinesis / Part Control (ดูดของในแมพที่ขยับได้มาหมุนล้อมเป้า / พุ่งตามเป็นฝูง / ยกลอยแล้วปล่อย)
+--   2. Hat / Accessory Drone (ถอดหมวกและของแต่งตัวให้บินวนรอบหัวเป้าเหมือนของมีชีวิต)
+--   3. Weird Pose / Creepy Physics (ลอยกลับหัว / นอนไถพื้น / หุ่นแข็งทื่อไร้แอนิเมชัน / เดินเอียงหลอน)
+--   4. Map Poltergeist (สั่งกด ClickDetector & ProximityPrompt รอบเป้าหรือรอบตัวรัวๆ ให้ประตู/ไฟ/ปุ่มเปิดปิดเอง)
+--   5. Spectate Target (แอบส่องกล้องดูปฏิกิริยาเป้าหมายจากระยะไกล)
+
+local Players          = game:GetService("Players")
+local RunService       = game:GetService("RunService")
+local TweenService     = game:GetService("TweenService")
+local UserInputService = game:GetService("UserInputService")
+local VirtualUser      = game:GetService("VirtualUser")
+
+local LocalPlayer = Players.LocalPlayer
+
+-- ================= CLEANUP OLD INSTANCE =================
+_G.__NonTPTroll_RunId = (_G.__NonTPTroll_RunId or 0) + 1
+local MY_RUN_ID = _G.__NonTPTroll_RunId
+
+if _G.__NonTPTroll_Conns then
+    for _, c in ipairs(_G.__NonTPTroll_Conns) do
+        pcall(function() c:Disconnect() end)
+    end
+end
+_G.__NonTPTroll_Conns = {}
+
+local function trackConn(conn)
+    if conn then table.insert(_G.__NonTPTroll_Conns, conn) end
+    return conn
+end
+
+-- ================= STATE =================
+local State = {
+    SelectedPlayer   = nil,
+    PlayerFilter     = "",
+    SpectateTarget   = false,
+
+    -- 1. Telekinesis / Unanchored Parts
+    PartMode         = "NONE", -- "NONE" | "RING" | "SWARM" | "LIFT"
+    PartRadius       = 7.0,
+    PartSpeed        = 4.5,
+    PartScanRange    = 120,
+    MaxParts         = 35,
+
+    -- 2. Hat / Accessory Drone
+    HatDroneMode     = "NONE", -- "NONE" | "ORBIT" | "STARE" | "TORNADO"
+    HatRadius        = 3.5,
+
+    -- 3. Weird Pose
+    PoseMode         = "NONE", -- "NONE" | "UPSIDE" | "SLIDE" | "STIFF" | "TILT"
+
+    -- 4. Map Poltergeist
+    MapSpam          = false,
+    MapSpamRange     = 35,
+
+    AntiAFK          = true,
+}
+
+local ControlledParts = {} -- [BasePart] = { origCanCollide = bool }
+local DetachedHats    = {} -- { handle = BasePart }
+local OrbitAngle      = 0
+local SavedHipHeight  = nil
+
+-- ================= HELPERS =================
+local function tweenObj(obj, props, dur)
+    pcall(function()
+        TweenService:Create(obj, TweenInfo.new(dur or 0.16, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), props):Play()
+    end)
+end
+
+local function findTargetPlayer()
+    if not State.SelectedPlayer then return nil end
+    local p = Players:FindFirstChild(State.SelectedPlayer)
+    if p and p ~= LocalPlayer and p.Character then
+        return p
+    end
+    return nil
+end
+
+local function getTargetHRP(player)
+    if not player or not player.Character then return nil end
+    return player.Character:FindFirstChild("HumanoidRootPart")
+end
+
+local function getMyChar()
+    local char = LocalPlayer.Character
+    if not char then return nil, nil, nil end
+    return char, char:FindFirstChild("HumanoidRootPart"), char:FindFirstChildOfClass("Humanoid")
+end
+
+local function syncCameraSubject()
+    local cam = workspace.CurrentCamera
+    if not cam then return end
+    if State.SpectateTarget then
+        local target = findTargetPlayer()
+        local tHum = target and target.Character and target.Character:FindFirstChildOfClass("Humanoid")
+        if tHum then
+            cam.CameraType = Enum.CameraType.Custom
+            cam.CameraSubject = tHum
+            return
+        end
+    end
+    local _, _, myHum = getMyChar()
+    if myHum then
+        cam.CameraType = Enum.CameraType.Custom
+        cam.CameraSubject = myHum
+    end
+end
+
+local function claimNetworkRadius()
+    pcall(function()
+        if sethiddenproperty then
+            sethiddenproperty(LocalPlayer, "SimulationRadius", 1000)
+            sethiddenproperty(LocalPlayer, "MaxSimulationRadius", 1000)
+        end
+    end)
+    pcall(function()
+        LocalPlayer.SimulationRadius = 1000
+    end)
+end
+
+-- ================= 1. TELEKINESIS / PART CONTROL =================
+local function isCharacterPart(part)
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr.Character and part:IsDescendantOf(plr.Character) then
+            return true
+        end
+    end
+    return false
+end
+
+local function releaseAllParts()
+    for part, info in pairs(ControlledParts) do
+        if part and part.Parent then
+            pcall(function()
+                part.CanCollide = info.origCanCollide
+            end)
+        end
+    end
+    ControlledParts = {}
+end
+
+local function scanUnanchoredParts(centerPos)
+    local count = 0
+    for p, _ in pairs(ControlledParts) do
+        if p and p.Parent and not p.Anchored then
+            count = count + 1
+        else
+            ControlledParts[p] = nil
+        end
+    end
+    if count >= State.MaxParts then return end
+
+    for _, obj in ipairs(workspace:GetDescendants()) do
+        if count >= State.MaxParts then break end
+        if obj:IsA("BasePart") and not obj.Anchored and not ControlledParts[obj] then
+            if obj.Size.Magnitude < 45 and not isCharacterPart(obj) then
+                if (obj.Position - centerPos).Magnitude <= State.PartScanRange then
+                    ControlledParts[obj] = { origCanCollide = obj.CanCollide }
+                    pcall(function()
+                        obj.CanCollide = false
+                    end)
+                    count = count + 1
+                end
+            end
+        end
+    end
+end
+
+-- ================= 2. HAT / ACCESSORY DRONE =================
+local function detachMyHats()
+    DetachedHats = {}
+    local char = LocalPlayer.Character
+    if not char then return 0 end
+
+    for _, acc in ipairs(char:GetChildren()) do
+        if acc:IsA("Accessory") then
+            local handle = acc:FindFirstChild("Handle")
+            if handle and handle:IsA("BasePart") then
+                for _, child in ipairs(handle:GetChildren()) do
+                    if child:IsA("Weld") or child:IsA("WeldConstraint") or child:IsA("Motor6D") then
+                        pcall(function() child:Destroy() end)
+                    end
+                end
+                pcall(function()
+                    handle.CanCollide = false
+                    handle.Massless = true
+                end)
+                table.insert(DetachedHats, handle)
+            end
+        end
+    end
+    return #DetachedHats
+end
+
+-- ================= 3. WEIRD POSE / CREEPY PHYSICS =================
+local function resetPose()
+    local char, hrp, hum = getMyChar()
+    if not (char and hrp and hum) then return end
+    if SavedHipHeight ~= nil then
+        pcall(function() hum.HipHeight = SavedHipHeight end)
+        SavedHipHeight = nil
+    end
+    pcall(function()
+        hum.PlatformStand = false
+        local rootJoint = hrp:FindFirstChild("RootJoint") or (char:FindFirstChild("LowerTorso") and char.LowerTorso:FindFirstChild("Root"))
+        if rootJoint and rootJoint:IsA("Motor6D") then
+            rootJoint.C0 = rootJoint:GetAttribute("OrigC0") or rootJoint.C0
+        end
+    end)
+end
+
+local function applyPoseFrame()
+    local char, hrp, hum = getMyChar()
+    if not (char and hrp and hum) then return end
+
+    local rootJoint = hrp:FindFirstChild("RootJoint") or (char:FindFirstChild("LowerTorso") and char.LowerTorso:FindFirstChild("Root"))
+    if rootJoint and rootJoint:IsA("Motor6D") and not rootJoint:GetAttribute("OrigC0") then
+        rootJoint:SetAttribute("OrigC0", rootJoint.C0)
+    end
+    local origC0 = rootJoint and rootJoint:GetAttribute("OrigC0")
+
+    if State.PoseMode == "NONE" then return end
+
+    if SavedHipHeight == nil then
+        SavedHipHeight = hum.HipHeight
+    end
+
+    if State.PoseMode == "UPSIDE" then
+        hum.HipHeight = (SavedHipHeight or 0) + 1.8
+        if rootJoint and origC0 then
+            rootJoint.C0 = origC0 * CFrame.Angles(0, 0, math.pi)
+        end
+    elseif State.PoseMode == "SLIDE" then
+        hum.HipHeight = -1.2
+        if rootJoint and origC0 then
+            rootJoint.C0 = origC0 * CFrame.Angles(math.rad(90), 0, 0)
+        end
+    elseif State.PoseMode == "TILT" then
+        hum.HipHeight = SavedHipHeight or 0
+        if rootJoint and origC0 then
+            rootJoint.C0 = origC0 * CFrame.Angles(math.rad(38), 0, math.rad(25))
+        end
+    elseif State.PoseMode == "STIFF" then
+        hum.HipHeight = SavedHipHeight or 0
+        local animator = hum:FindFirstChildOfClass("Animator")
+        if animator then
+            for _, track in ipairs(animator:GetPlayingAnimationTracks()) do
+                pcall(function() track:Stop(0) end)
+            end
+        end
+    end
+end
+
+-- ================= 4. MAP POLTERGEIST =================
+local function triggerMapInteractions(centerPos)
+    for _, obj in ipairs(workspace:GetDescendants()) do
+        if obj:IsA("ClickDetector") then
+            local parentPart = obj.Parent
+            if parentPart and parentPart:IsA("BasePart") then
+                if (parentPart.Position - centerPos).Magnitude <= State.MapSpamRange then
+                    pcall(function()
+                        if fireclickdetector then
+                            fireclickdetector(obj)
+                        end
+                    end)
+                end
+            end
+        elseif obj:IsA("ProximityPrompt") and obj.Enabled then
+            local parentPart = obj.Parent
+            local pos = nil
+            if parentPart:IsA("BasePart") then
+                pos = parentPart.Position
+            elseif parentPart:IsA("Attachment") then
+                pos = parentPart.WorldPosition
+            end
+            if pos and (pos - centerPos).Magnitude <= State.MapSpamRange then
+                pcall(function()
+                    if fireproximityprompt then
+                        fireproximityprompt(obj)
+                    end
+                end)
+            end
+        end
+    end
+end
+
+-- Anti-AFK
+trackConn(LocalPlayer.Idled:Connect(function()
+    if State.AntiAFK then
+        pcall(function()
+            VirtualUser:CaptureController()
+            VirtualUser:ClickButton2(Vector2.new())
+        end)
+    end
+end))
+
+-- ================= UI (MODERN DARK NON-TP TROLL HUB v6) =================
+local function safeParentGui(gui)
+    local targets = {}
+    pcall(function()
+        if gethui then
+            local h = gethui()
+            if h then table.insert(targets, h) end
+        end
+    end)
+    pcall(function()
+        local cg = game:GetService("CoreGui")
+        if cg then table.insert(targets, cg) end
+    end)
+    pcall(function()
+        local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui") or LocalPlayer:WaitForChild("PlayerGui", 5)
+        if pg then table.insert(targets, pg) end
+    end)
+    for _, parent in ipairs(targets) do
+        pcall(function()
+            local old = parent:FindFirstChild("UniversalNonTPTroll_v6")
+            if old then old:Destroy() end
+        end)
+    end
+    for _, parent in ipairs(targets) do
+        local ok = pcall(function() gui.Parent = parent end)
+        if ok and gui.Parent == parent then return true end
+    end
+    return false
+end
+
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = "UniversalNonTPTroll_v6"
+ScreenGui.ResetOnSpawn = false
+ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+ScreenGui.DisplayOrder = 9999
+ScreenGui.IgnoreGuiInset = false
+safeParentGui(ScreenGui)
+
+local C = {
+    Bg         = Color3.fromRGB(13, 14, 21),
+    Surface    = Color3.fromRGB(21, 23, 35),
+    SurfaceAlt = Color3.fromRGB(30, 33, 49),
+    Header     = Color3.fromRGB(17, 19, 30),
+    Stroke     = Color3.fromRGB(54, 60, 86),
+    Text       = Color3.fromRGB(244, 246, 255),
+    SubText    = Color3.fromRGB(148, 156, 184),
+    Cyan       = Color3.fromRGB(34, 211, 238),
+    Violet     = Color3.fromRGB(168, 85, 247),
+    Pink       = Color3.fromRGB(236, 72, 153),
+    Amber      = Color3.fromRGB(251, 191, 36),
+    Green      = Color3.fromRGB(52, 211, 153),
+    Red        = Color3.fromRGB(244, 63, 94),
+    SwitchOff  = Color3.fromRGB(55, 60, 82),
+}
+
+local function addCorner(p, r)
+    local c = Instance.new("UICorner")
+    c.CornerRadius = UDim.new(0, r or 10)
+    c.Parent = p
+    return c
+end
+
+local function addStroke(p, col, th, trans)
+    local s = Instance.new("UIStroke")
+    s.Color = col or C.Stroke
+    s.Thickness = th or 1
+    s.Transparency = trans or 0
+    s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+    s.Parent = p
+    return s
+end
+
+local function addPad(p, t, b, l, r)
+    local pad = Instance.new("UIPadding")
+    pad.PaddingTop = UDim.new(0, t or 0)
+    pad.PaddingBottom = UDim.new(0, b or 0)
+    pad.PaddingLeft = UDim.new(0, l or 0)
+    pad.PaddingRight = UDim.new(0, r or 0)
+    pad.Parent = p
+    return pad
+end
+
+local function makeDraggable(handle, target)
+    local dragging, dragInput, dragStart, startPos
+    handle.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            dragStart = input.Position
+            startPos = target.Position
+            input.Changed:Connect(function()
+                if input.UserInputState == Enum.UserInputState.End then dragging = false end
+            end)
+        end
+    end)
+    handle.InputChanged:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+            dragInput = input
+        end
+    end)
+    trackConn(UserInputService.InputChanged:Connect(function(input)
+        if input == dragInput and dragging then
+            local d = input.Position - dragStart
+            target.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+        end
+    end))
+end
+
+-- ปุ่มลอยเปิด/ปิดเมนู
+local FloatBtn = Instance.new("TextButton")
+FloatBtn.Size = UDim2.new(0, 88, 0, 36)
+FloatBtn.Position = UDim2.new(0, 14, 0.22, 0)
+FloatBtn.BackgroundColor3 = C.Surface
+FloatBtn.Text = ""
+FloatBtn.AutoButtonColor = false
+FloatBtn.Parent = ScreenGui
+addCorner(FloatBtn, 18)
+local FloatStroke = addStroke(FloatBtn, C.Cyan, 1.5, 0.15)
+makeDraggable(FloatBtn, FloatBtn)
+
+local FloatDot = Instance.new("Frame")
+FloatDot.Size = UDim2.new(0, 9, 0, 9)
+FloatDot.Position = UDim2.new(0, 12, 0.5, -4)
+FloatDot.BackgroundColor3 = C.SubText
+FloatDot.BorderSizePixel = 0
+FloatDot.Parent = FloatBtn
+addCorner(FloatDot, 5)
+
+local FloatTxt = Instance.new("TextLabel")
+FloatTxt.Size = UDim2.new(1, -26, 1, 0)
+FloatTxt.Position = UDim2.new(0, 24, 0, 0)
+FloatTxt.BackgroundTransparency = 1
+FloatTxt.Text = "NON-TP"
+FloatTxt.TextColor3 = C.Text
+FloatTxt.Font = Enum.Font.GothamBold
+FloatTxt.TextSize = 11
+FloatTxt.TextXAlignment = Enum.TextXAlignment.Left
+FloatTxt.Parent = FloatBtn
+
+-- หน้าต่างหลัก
+local Main = Instance.new("Frame")
+Main.Size = UDim2.new(0, 366, 0, 420)
+Main.Position = UDim2.new(0.5, -183, 0.5, -210)
+Main.BackgroundColor3 = C.Bg
+Main.BorderSizePixel = 0
+Main.ClipsDescendants = true
+Main.Visible = true
+Main.Parent = ScreenGui
+addCorner(Main, 14)
+addStroke(Main, C.Stroke, 1.2, 0.2)
+
+local TopBar = Instance.new("Frame")
+TopBar.Size = UDim2.new(1, 0, 0, 2)
+TopBar.BackgroundColor3 = C.Cyan
+TopBar.BorderSizePixel = 0
+TopBar.Parent = Main
+local Grad = Instance.new("UIGradient", TopBar)
+Grad.Color = ColorSequence.new({
+    ColorSequenceKeypoint.new(0, C.Cyan),
+    ColorSequenceKeypoint.new(0.5, C.Violet),
+    ColorSequenceKeypoint.new(1, C.Amber),
+})
+
+local Header = Instance.new("Frame")
+Header.Size = UDim2.new(1, 0, 0, 40)
+Header.Position = UDim2.new(0, 0, 0, 2)
+Header.BackgroundColor3 = C.Header
+Header.BorderSizePixel = 0
+Header.Parent = Main
+makeDraggable(Header, Main)
+
+local TitleLbl = Instance.new("TextLabel")
+TitleLbl.Size = UDim2.new(1, -90, 0, 18)
+TitleLbl.Position = UDim2.new(0, 14, 0, 5)
+TitleLbl.BackgroundTransparency = 1
+TitleLbl.Text = "Non-TP Troll Hub v6"
+TitleLbl.TextColor3 = C.Text
+TitleLbl.Font = Enum.Font.GothamBold
+TitleLbl.TextSize = 13
+TitleLbl.TextXAlignment = Enum.TextXAlignment.Left
+TitleLbl.Parent = Header
+
+local SubLbl = Instance.new("TextLabel")
+SubLbl.Size = UDim2.new(1, -90, 0, 14)
+SubLbl.Position = UDim2.new(0, 14, 0, 22)
+SubLbl.BackgroundTransparency = 1
+SubLbl.Text = "ดูดของในแมพ • หมวกบิน • ท่าหลอน • ป่วนแมพ"
+SubLbl.TextColor3 = C.SubText
+SubLbl.Font = Enum.Font.GothamMedium
+SubLbl.TextSize = 10
+SubLbl.TextXAlignment = Enum.TextXAlignment.Left
+SubLbl.Parent = Header
+
+local MinBtn = Instance.new("TextButton")
+MinBtn.Size = UDim2.new(0, 28, 0, 28)
+MinBtn.Position = UDim2.new(1, -38, 0.5, -14)
+MinBtn.BackgroundColor3 = C.SurfaceAlt
+MinBtn.Text = "–"
+MinBtn.TextColor3 = C.SubText
+MinBtn.Font = Enum.Font.GothamBold
+MinBtn.TextSize = 16
+MinBtn.Parent = Header
+addCorner(MinBtn, 8)
+
+FloatBtn.MouseButton1Click:Connect(function() Main.Visible = not Main.Visible end)
+MinBtn.MouseButton1Click:Connect(function() Main.Visible = false end)
+
+-- แถบสถานะ
+local StatusCard = Instance.new("Frame")
+StatusCard.Size = UDim2.new(1, -20, 0, 32)
+StatusCard.Position = UDim2.new(0, 10, 0, 48)
+StatusCard.BackgroundColor3 = C.Surface
+StatusCard.Parent = Main
+addCorner(StatusCard, 9)
+addStroke(StatusCard, C.Stroke, 1, 0.45)
+
+local StatusLbl = Instance.new("TextLabel")
+StatusLbl.Size = UDim2.new(1, -16, 1, 0)
+StatusLbl.Position = UDim2.new(0, 8, 0, 0)
+StatusLbl.BackgroundTransparency = 1
+StatusLbl.Text = "สแตนด์บาย | เป้าหมาย: ยังไม่ได้เลือก"
+StatusLbl.TextColor3 = C.Cyan
+StatusLbl.Font = Enum.Font.GothamBold
+StatusLbl.TextSize = 10
+StatusLbl.TextXAlignment = Enum.TextXAlignment.Left
+StatusLbl.TextTruncate = Enum.TextTruncate.AtEnd
+StatusLbl.Parent = StatusCard
+
+local function refreshStatus(extra)
+    local tName = State.SelectedPlayer or "ยังไม่ได้เลือก"
+    local tags = {}
+    if State.PartMode ~= "NONE" then table.insert(tags, "ของ:" .. State.PartMode) end
+    if State.HatDroneMode ~= "NONE" then table.insert(tags, "หมวก:" .. State.HatDroneMode) end
+    if State.PoseMode ~= "NONE" then table.insert(tags, "ท่า:" .. State.PoseMode) end
+    if State.MapSpam then table.insert(tags, "ป่วนแมพ:ON") end
+    if State.SpectateTarget then table.insert(tags, "ส่อง:ON") end
+    local actTxt = (#tags > 0) and table.concat(tags, " | ") or "สแตนด์บาย"
+    StatusLbl.Text = string.format(" %s | เป้า: %s%s", actTxt, tName, extra and (" (" .. extra .. ")") or "")
+    local activeAny = (#tags > 0)
+    FloatDot.BackgroundColor3 = activeAny and C.Green or C.SubText
+    FloatStroke.Color = activeAny and C.Violet or C.Cyan
+end
+
+-- Tabs
+local TabBar = Instance.new("Frame")
+TabBar.Size = UDim2.new(1, -20, 0, 32)
+TabBar.Position = UDim2.new(0, 10, 0, 86)
+TabBar.BackgroundColor3 = C.Surface
+TabBar.Parent = Main
+addCorner(TabBar, 9)
+addStroke(TabBar, C.Stroke, 1, 0.5)
+
+local TabLayout = Instance.new("UIListLayout", TabBar)
+TabLayout.FillDirection = Enum.FillDirection.Horizontal
+TabLayout.Padding = UDim.new(0, 4)
+TabLayout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+TabLayout.VerticalAlignment = Enum.VerticalAlignment.Center
+
+local Body = Instance.new("Frame")
+Body.Size = UDim2.new(1, -20, 1, -130)
+Body.Position = UDim2.new(0, 10, 0, 124)
+Body.BackgroundTransparency = 1
+Body.Parent = Main
+
+local Pages, TabBtns = {}, {}
+local function createTab(id, title)
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.new(0.24, 0, 0, 24)
+    btn.BackgroundColor3 = C.Surface
+    btn.TextColor3 = C.SubText
+    btn.Font = Enum.Font.GothamBold
+    btn.TextSize = 10
+    btn.Text = title
+    btn.AutoButtonColor = false
+    btn.Parent = TabBar
+    addCorner(btn, 7)
+
+    local page = Instance.new("ScrollingFrame")
+    page.Size = UDim2.new(1, 0, 1, 0)
+    page.BackgroundTransparency = 1
+    page.BorderSizePixel = 0
+    page.ScrollBarThickness = 3
+    page.AutomaticCanvasSize = Enum.AutomaticSize.Y
+    page.CanvasSize = UDim2.new(0, 0, 0, 0)
+    page.Visible = false
+    page.Parent = Body
+    addPad(page, 2, 10, 1, 4)
+
+    local layout = Instance.new("UIListLayout", page)
+    layout.Padding = UDim.new(0, 7)
+    layout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+
+    Pages[id] = page
+    TabBtns[id] = btn
+    return page, btn
+end
+
+local function switchTab(id)
+    for k, p in pairs(Pages) do
+        local act = (k == id)
+        p.Visible = act
+        tweenObj(TabBtns[k], {
+            BackgroundColor3 = act and C.Violet or C.Surface,
+            TextColor3 = act and Color3.new(1, 1, 1) or C.SubText,
+        }, 0.14)
+    end
+end
+
+local PageTele    = createTab("Tele",    "ดูดของ/หมวก")
+local PagePose    = createTab("Pose",    "ท่าหลอน/แมพ")
+local PagePlayers = createTab("Players", "รายชื่อคน")
+local PageTune    = createTab("Tune",    "ตั้งค่า")
+
+TabBtns.Tele.MouseButton1Click:Connect(function() switchTab("Tele") end)
+TabBtns.Pose.MouseButton1Click:Connect(function() switchTab("Pose") end)
+TabBtns.Players.MouseButton1Click:Connect(function() switchTab("Players") end)
+TabBtns.Tune.MouseButton1Click:Connect(function() switchTab("Tune") end)
+
+local function addSection(parent, txt)
+    local l = Instance.new("TextLabel")
+    l.Size = UDim2.new(1, -2, 0, 16)
+    l.BackgroundTransparency = 1
+    l.Text = txt
+    l.TextColor3 = C.SubText
+    l.Font = Enum.Font.GothamBold
+    l.TextSize = 10
+    l.TextXAlignment = Enum.TextXAlignment.Left
+    l.Parent = parent
+    return l
+end
+
+local function addSwitch(parent, title, sub, initVal, col, isHero, cb)
+    local card = Instance.new("TextButton")
+    card.Size = UDim2.new(1, -2, 0, isHero and 50 or 44)
+    card.BackgroundColor3 = isHero and C.SurfaceAlt or C.Surface
+    card.Text = ""
+    card.AutoButtonColor = false
+    card.Parent = parent
+    addCorner(card, 10)
+    local stStroke = addStroke(card, initVal and (col or C.Green) or C.Stroke, isHero and 1.2 or 1, initVal and 0.25 or 0.5)
+
+    local t1 = Instance.new("TextLabel")
+    t1.Size = UDim2.new(1, -72, 0, 18)
+    t1.Position = UDim2.new(0, 12, 0, isHero and 7 or 5)
+    t1.BackgroundTransparency = 1
+    t1.Text = title
+    t1.TextColor3 = C.Text
+    t1.Font = Enum.Font.GothamBold
+    t1.TextSize = 11
+    t1.TextXAlignment = Enum.TextXAlignment.Left
+    t1.TextTruncate = Enum.TextTruncate.AtEnd
+    t1.Parent = card
+
+    local t2 = Instance.new("TextLabel")
+    t2.Size = UDim2.new(1, -72, 0, 14)
+    t2.Position = UDim2.new(0, 12, 0, isHero and 26 or 23)
+    t2.BackgroundTransparency = 1
+    t2.Text = sub
+    t2.TextColor3 = C.SubText
+    t2.Font = Enum.Font.GothamMedium
+    t2.TextSize = 10
+    t2.TextXAlignment = Enum.TextXAlignment.Left
+    t2.TextTruncate = Enum.TextTruncate.AtEnd
+    t2.Parent = card
+
+    local pill = Instance.new("Frame")
+    pill.Size = UDim2.new(0, 44, 0, 24)
+    pill.Position = UDim2.new(1, -56, 0.5, -12)
+    pill.BackgroundColor3 = initVal and (col or C.Green) or C.SwitchOff
+    pill.BorderSizePixel = 0
+    pill.Parent = card
+    addCorner(pill, 12)
+
+    local knob = Instance.new("Frame")
+    knob.Size = UDim2.new(0, 18, 0, 18)
+    knob.Position = initVal and UDim2.new(1, -21, 0.5, -9) or UDim2.new(0, 3, 0.5, -9)
+    knob.BackgroundColor3 = Color3.new(1, 1, 1)
+    knob.BorderSizePixel = 0
+    knob.Parent = pill
+    addCorner(knob, 9)
+
+    local st = initVal
+    local function setState(nv, silent)
+        st = nv
+        local cAct = col or C.Green
+        tweenObj(pill, { BackgroundColor3 = st and cAct or C.SwitchOff }, 0.15)
+        tweenObj(knob, { Position = st and UDim2.new(1, -21, 0.5, -9) or UDim2.new(0, 3, 0.5, -9) }, 0.15)
+        tweenObj(stStroke, { Color = st and cAct or C.Stroke, Transparency = st and 0.2 or 0.5 }, 0.15)
+        if not silent and cb then cb(st) end
+    end
+
+    card.MouseButton1Click:Connect(function() setState(not st, false) end)
+    return card, setState
+end
+
+local function addStepper(parent, title, initVal, step, minV, maxV, suffix, cb)
+    local row = Instance.new("Frame")
+    row.Size = UDim2.new(1, -2, 0, 36)
+    row.BackgroundColor3 = C.Surface
+    row.Parent = parent
+    addCorner(row, 9)
+    addStroke(row, C.Stroke, 1, 0.5)
+
+    local val = initVal
+    local lbl = Instance.new("TextLabel")
+    lbl.Size = UDim2.new(0.56, 0, 1, 0)
+    lbl.Position = UDim2.new(0, 12, 0, 0)
+    lbl.BackgroundTransparency = 1
+    lbl.TextColor3 = C.Text
+    lbl.Font = Enum.Font.GothamMedium
+    lbl.TextSize = 11
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.Text = title
+    lbl.Parent = row
+
+    local badge = Instance.new("TextLabel")
+    badge.Size = UDim2.new(0, 52, 0, 22)
+    badge.Position = UDim2.new(1, -124, 0.5, -11)
+    badge.BackgroundColor3 = C.Bg
+    badge.TextColor3 = C.Cyan
+    badge.Font = Enum.Font.GothamBold
+    badge.TextSize = 11
+    badge.Parent = row
+    addCorner(badge, 6)
+
+    local function setV(nv)
+        val = math.clamp(math.floor(nv * 100 + 0.5) / 100, minV, maxV)
+        badge.Text = string.format("%.1f", val) .. (suffix or "")
+        if cb then cb(val) end
+    end
+
+    local m = Instance.new("TextButton")
+    m.Size = UDim2.new(0, 28, 0, 24)
+    m.Position = UDim2.new(1, -66, 0.5, -12)
+    m.BackgroundColor3 = C.SurfaceAlt
+    m.Text = "-"
+    m.TextColor3 = C.Text
+    m.Font = Enum.Font.GothamBold
+    m.TextSize = 14
+    m.Parent = row
+    addCorner(m, 6)
+
+    local p = Instance.new("TextButton")
+    p.Size = UDim2.new(0, 28, 0, 24)
+    p.Position = UDim2.new(1, -34, 0.5, -12)
+    p.BackgroundColor3 = C.SurfaceAlt
+    p.Text = "+"
+    p.TextColor3 = C.Text
+    p.Font = Enum.Font.GothamBold
+    p.TextSize = 14
+    p.Parent = row
+    addCorner(p, 6)
+
+    m.MouseButton1Click:Connect(function() setV(val - step) end)
+    p.MouseButton1Click:Connect(function() setV(val + step) end)
+    setV(initVal)
+    return setV
+end
+
+local function makeGridBtn(parent, txt, xScale, yPos, wScale, col)
+    local b = Instance.new("TextButton")
+    b.Size = UDim2.new(wScale, -3, 0, 32)
+    b.Position = UDim2.new(xScale, 0, 0, yPos)
+    b.BackgroundColor3 = C.SurfaceAlt
+    b.TextColor3 = col or C.Text
+    b.Font = Enum.Font.GothamBold
+    b.TextSize = 10
+    b.Text = txt
+    b.AutoButtonColor = false
+    b.Parent = parent
+    addCorner(b, 8)
+    addStroke(b, C.Stroke, 1, 0.45)
+    return b
+end
+
+-- ================= TAB 1: ดูดของในแมพ & หมวกบิน =================
+addSection(PageTele, "1. Telekinesis — ควบคุมของในแมพ (Unanchored)")
+local PartGrid = Instance.new("Frame")
+PartGrid.Size = UDim2.new(1, -2, 0, 68)
+PartGrid.BackgroundTransparency = 1
+PartGrid.Parent = PageTele
+
+local BtnPartRing  = makeGridBtn(PartGrid, "วงแหวนล้อมเป้า", 0, 0, 0.5, C.Cyan)
+local BtnPartSwarm = makeGridBtn(PartGrid, "ฝูงของไล่ตาม",   0.5, 0, 0.5, C.Pink)
+local BtnPartLift  = makeGridBtn(PartGrid, "ยกลอยผีหลอก",    0, 36, 0.5, C.Amber)
+local BtnPartStop  = makeGridBtn(PartGrid, "ปล่อยของทั้งหมด", 0.5, 36, 0.5, C.SubText)
+
+local function setPartMode(m)
+    State.PartMode = (m == "NONE" or State.PartMode == m) and "NONE" or m
+    if State.PartMode == "NONE" then
+        releaseAllParts()
+    else
+        claimNetworkRadius()
+    end
+    BtnPartRing.BackgroundColor3  = (State.PartMode == "RING")  and C.Cyan  or C.SurfaceAlt
+    BtnPartRing.TextColor3        = (State.PartMode == "RING")  and C.Bg    or C.Cyan
+    BtnPartSwarm.BackgroundColor3 = (State.PartMode == "SWARM") and C.Pink  or C.SurfaceAlt
+    BtnPartSwarm.TextColor3       = (State.PartMode == "SWARM") and Color3.new(1,1,1) or C.Pink
+    BtnPartLift.BackgroundColor3  = (State.PartMode == "LIFT")  and C.Amber or C.SurfaceAlt
+    BtnPartLift.TextColor3        = (State.PartMode == "LIFT")  and C.Bg    or C.Amber
+    refreshStatus()
+end
+
+BtnPartRing.MouseButton1Click:Connect(function() setPartMode("RING") end)
+BtnPartSwarm.MouseButton1Click:Connect(function() setPartMode("SWARM") end)
+BtnPartLift.MouseButton1Click:Connect(function() setPartMode("LIFT") end)
+BtnPartStop.MouseButton1Click:Connect(function() setPartMode("NONE") end)
+
+addSection(PageTele, "2. Hat Drone — ถอดหมวก/ของแต่งตัวบินไปป่วน")
+local HatGrid = Instance.new("Frame")
+HatGrid.Size = UDim2.new(1, -2, 0, 68)
+HatGrid.BackgroundTransparency = 1
+HatGrid.Parent = PageTele
+
+local BtnHatOrbit   = makeGridBtn(HatGrid, "หมวกบินวนรอบหัว", 0, 0, 0.5, C.Violet)
+local BtnHatStare   = makeGridBtn(HatGrid, "หมวกลอยจ่อหน้า",  0.5, 0, 0.5, C.Cyan)
+local BtnHatTornado = makeGridBtn(HatGrid, "พายุหมวกหมุนไว",  0, 36, 0.5, C.Pink)
+local BtnHatStop    = makeGridBtn(HatGrid, "หยุดบังคับหมวก",  0.5, 36, 0.5, C.SubText)
+
+local function setHatMode(m)
+    State.HatDroneMode = (m == "NONE" or State.HatDroneMode == m) and "NONE" or m
+    if State.HatDroneMode ~= "NONE" and #DetachedHats == 0 then
+        local n = detachMyHats()
+        if n == 0 then
+            State.HatDroneMode = "NONE"
+            refreshStatus("ตัวละครไม่มีหมวก/Accessory")
+            return
+        end
+    end
+    BtnHatOrbit.BackgroundColor3   = (State.HatDroneMode == "ORBIT")   and C.Violet or C.SurfaceAlt
+    BtnHatOrbit.TextColor3         = (State.HatDroneMode == "ORBIT")   and Color3.new(1,1,1) or C.Violet
+    BtnHatStare.BackgroundColor3   = (State.HatDroneMode == "STARE")   and C.Cyan   or C.SurfaceAlt
+    BtnHatStare.TextColor3         = (State.HatDroneMode == "STARE")   and C.Bg     or C.Cyan
+    BtnHatTornado.BackgroundColor3 = (State.HatDroneMode == "TORNADO") and C.Pink   or C.SurfaceAlt
+    BtnHatTornado.TextColor3       = (State.HatDroneMode == "TORNADO") and Color3.new(1,1,1) or C.Pink
+    refreshStatus()
+end
+
+BtnHatOrbit.MouseButton1Click:Connect(function() setHatMode("ORBIT") end)
+BtnHatStare.MouseButton1Click:Connect(function() setHatMode("STARE") end)
+BtnHatTornado.MouseButton1Click:Connect(function() setHatMode("TORNADO") end)
+BtnHatStop.MouseButton1Click:Connect(function() setHatMode("NONE") end)
+
+addSwitch(
+    PageTele,
+    "แอบส่องกล้องตามเป้าหมาย (Spectate)",
+    "ยืนนิ่งอยู่ไกลๆ แล้วส่องกล้องดูของ/หมวกป่วนเป้า",
+    false,
+    C.Violet,
+    true,
+    function(on)
+        State.SpectateTarget = on
+        syncCameraSubject()
+        refreshStatus()
+    end
+)
+
+-- ================= TAB 2: ท่าหลอน & ป่วนแมพ =================
+addSection(PagePose, "3. Weird Pose — ท่าทางหลอนผิดธรรมชาติ")
+local PoseGrid = Instance.new("Frame")
+PoseGrid.Size = UDim2.new(1, -2, 0, 104)
+PoseGrid.BackgroundTransparency = 1
+PoseGrid.Parent = PagePose
+
+local BtnPoseUp    = makeGridBtn(PoseGrid, "ลอยกลับหัว",      0, 0, 0.5, C.Cyan)
+local BtnPoseSlide = makeGridBtn(PoseGrid, "นอนไถพื้น",       0.5, 0, 0.5, C.Amber)
+local BtnPoseStiff = makeGridBtn(PoseGrid, "หุ่นแข็งทื่อ",     0, 36, 0.5, C.Violet)
+local BtnPoseTilt  = makeGridBtn(PoseGrid, "เดินเอียงหลอน",   0.5, 36, 0.5, C.Pink)
+local BtnPoseReset = makeGridBtn(PoseGrid, "คืนท่าปกติ",      0, 72, 1.0, C.Green)
+
+local function setPoseMode(m)
+    resetPose()
+    State.PoseMode = (m == "NONE" or State.PoseMode == m) and "NONE" or m
+    BtnPoseUp.BackgroundColor3    = (State.PoseMode == "UPSIDE") and C.Cyan   or C.SurfaceAlt
+    BtnPoseUp.TextColor3          = (State.PoseMode == "UPSIDE") and C.Bg     or C.Cyan
+    BtnPoseSlide.BackgroundColor3 = (State.PoseMode == "SLIDE")  and C.Amber  or C.SurfaceAlt
+    BtnPoseSlide.TextColor3       = (State.PoseMode == "SLIDE")  and C.Bg     or C.Amber
+    BtnPoseStiff.BackgroundColor3 = (State.PoseMode == "STIFF")  and C.Violet or C.SurfaceAlt
+    BtnPoseStiff.TextColor3       = (State.PoseMode == "STIFF")  and Color3.new(1,1,1) or C.Violet
+    BtnPoseTilt.BackgroundColor3  = (State.PoseMode == "TILT")   and C.Pink   or C.SurfaceAlt
+    BtnPoseTilt.TextColor3        = (State.PoseMode == "TILT")   and Color3.new(1,1,1) or C.Pink
+    refreshStatus()
+end
+
+BtnPoseUp.MouseButton1Click:Connect(function() setPoseMode("UPSIDE") end)
+BtnPoseSlide.MouseButton1Click:Connect(function() setPoseMode("SLIDE") end)
+BtnPoseStiff.MouseButton1Click:Connect(function() setPoseMode("STIFF") end)
+BtnPoseTilt.MouseButton1Click:Connect(function() setPoseMode("TILT") end)
+BtnPoseReset.MouseButton1Click:Connect(function() setPoseMode("NONE") end)
+
+addSection(PagePose, "4. Map Poltergeist — ป่วนปุ่ม/ประตู/ไฟในแมพ")
+addSwitch(
+    PagePose,
+    "สั่งเปิด-ปิด/กดของรอบเป้ารัวๆ",
+    "กด ClickDetector & ProximityPrompt รอบเป้าหรือรอบตัว",
+    false,
+    C.Red,
+    true,
+    function(on)
+        State.MapSpam = on
+        refreshStatus()
+    end
+)
+
+local StopAllBtn = Instance.new("TextButton")
+StopAllBtn.Size = UDim2.new(1, -2, 0, 32)
+StopAllBtn.BackgroundColor3 = C.Red
+StopAllBtn.TextColor3 = Color3.new(1, 1, 1)
+StopAllBtn.Font = Enum.Font.GothamBold
+StopAllBtn.TextSize = 11
+StopAllBtn.Text = "หยุดระบบป่วนทั้งหมดทันที"
+StopAllBtn.Parent = PagePose
+addCorner(StopAllBtn, 9)
+
+StopAllBtn.MouseButton1Click:Connect(function()
+    setPartMode("NONE")
+    setHatMode("NONE")
+    setPoseMode("NONE")
+    State.MapSpam = false
+    State.SpectateTarget = false
+    syncCameraSubject()
+    refreshStatus("หยุดทั้งหมดแล้ว")
+end)
+
+-- ================= TAB 3: รายชื่อคนในเซิร์ฟ =================
+addSection(PagePlayers, "เลือกผู้เล่นเป้าหมาย (ถ้าไม่เลือกจะใช้รอบตัวเรา)")
+
+local SearchBox = Instance.new("TextBox")
+SearchBox.Size = UDim2.new(1, -2, 0, 28)
+SearchBox.BackgroundColor3 = C.Surface
+SearchBox.TextColor3 = C.Text
+SearchBox.PlaceholderText = "พิมพ์ชื่อเพื่อกรองรายชื่อ..."
+SearchBox.PlaceholderColor3 = C.SubText
+SearchBox.Text = ""
+SearchBox.Font = Enum.Font.GothamMedium
+SearchBox.TextSize = 11
+SearchBox.ClearTextOnFocus = false
+SearchBox.Parent = PagePlayers
+addCorner(SearchBox, 8)
+addStroke(SearchBox, C.Stroke, 1, 0.45)
+
+local RefreshBtn = Instance.new("TextButton")
+RefreshBtn.Size = UDim2.new(1, -2, 0, 28)
+RefreshBtn.BackgroundColor3 = C.SurfaceAlt
+RefreshBtn.TextColor3 = C.Cyan
+RefreshBtn.Font = Enum.Font.GothamBold
+RefreshBtn.TextSize = 11
+RefreshBtn.Text = "รีเฟรชรายชื่อผู้เล่น"
+RefreshBtn.Parent = PagePlayers
+addCorner(RefreshBtn, 8)
+addStroke(RefreshBtn, C.Cyan, 1, 0.4)
+
+local PlayerListFrame = Instance.new("Frame")
+PlayerListFrame.Size = UDim2.new(1, -2, 0, 175)
+PlayerListFrame.BackgroundTransparency = 1
+PlayerListFrame.Parent = PagePlayers
+
+local PListLayout = Instance.new("UIListLayout", PlayerListFrame)
+PListLayout.Padding = UDim.new(0, 5)
+PListLayout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+
+local function rebuildPlayerList()
+    for _, ch in ipairs(PlayerListFrame:GetChildren()) do
+        if ch:IsA("TextButton") then ch:Destroy() end
+    end
+    local q = string.lower(State.PlayerFilter or "")
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LocalPlayer then
+            local disp = plr.DisplayName .. " (@" .. plr.Name .. ")"
+            if q == "" or string.find(string.lower(disp), q, 1, true) then
+                local isSel = (State.SelectedPlayer == plr.Name)
+                local row = Instance.new("TextButton")
+                row.Size = UDim2.new(1, 0, 0, 30)
+                row.BackgroundColor3 = isSel and C.Violet or C.Surface
+                row.TextColor3 = isSel and Color3.new(1, 1, 1) or C.Text
+                row.Font = Enum.Font.GothamBold
+                row.TextSize = 11
+                row.Text = (isSel and "★ " or "") .. disp
+                row.TextTruncate = Enum.TextTruncate.AtEnd
+                row.Parent = PlayerListFrame
+                addCorner(row, 8)
+                addStroke(row, isSel and C.Violet or C.Stroke, 1, 0.45)
+
+                row.MouseButton1Click:Connect(function()
+                    State.SelectedPlayer = plr.Name
+                    rebuildPlayerList()
+                    syncCameraSubject()
+                    refreshStatus("เลือก " .. plr.Name)
+                end)
+            end
+        end
+    end
+end
+
+SearchBox:GetPropertyChangedSignal("Text"):Connect(function()
+    State.PlayerFilter = SearchBox.Text
+    rebuildPlayerList()
+end)
+
+RefreshBtn.MouseButton1Click:Connect(rebuildPlayerList)
+trackConn(Players.PlayerAdded:Connect(rebuildPlayerList))
+trackConn(Players.PlayerRemoving:Connect(function(plr)
+    if State.SelectedPlayer == plr.Name then
+        State.SelectedPlayer = nil
+        State.SpectateTarget = false
+        syncCameraSubject()
+    end
+    rebuildPlayerList()
+    refreshStatus()
+end))
+
+-- ================= TAB 4: ตั้งค่า =================
+addSection(PageTune, "ปรับระยะ & ความเร็ว")
+addStepper(PageTune, "รัศมีวงแหวนของลอย", State.PartRadius, 0.5, 2.0, 25.0, "m", function(v)
+    State.PartRadius = v
+end)
+addStepper(PageTune, "ความเร็วของ/หมวกหมุน", State.PartSpeed, 0.5, 1.0, 20.0, "", function(v)
+    State.PartSpeed = v
+end)
+addStepper(PageTune, "รัศมีหมวกบินวน", State.HatRadius, 0.5, 1.5, 12.0, "m", function(v)
+    State.HatRadius = v
+end)
+addStepper(PageTune, "ระยะป่วนปุ่ม/ประตู", State.MapSpamRange, 5, 10, 120, "m", function(v)
+    State.MapSpamRange = v
+end)
+addSwitch(PageTune, "Anti-AFK กันหลุด", "กันหลุดเมื่อยืนดูอยู่เฉยๆ", State.AntiAFK, C.Green, false, function(on)
+    State.AntiAFK = on
+end)
+
+-- ================= MAIN LOOPS =================
+trackConn(RunService.Heartbeat:Connect(function(dt)
+    if _G.__NonTPTroll_RunId ~= MY_RUN_ID then return end
+
+    OrbitAngle = OrbitAngle + dt * State.PartSpeed
+
+    local _, myHRP = getMyChar()
+    local target = findTargetPlayer()
+    local tHRP = getTargetHRP(target)
+    local focusHRP = tHRP or myHRP
+
+    -- 1. อัปเดตท่าหลอน
+    if State.PoseMode ~= "NONE" then
+        applyPoseFrame()
+    end
+
+    -- 2. อัปเดตดูดของในแมพ (Unanchored Parts)
+    if State.PartMode ~= "NONE" and focusHRP then
+        claimNetworkRadius()
+        local list = {}
+        for p, _ in pairs(ControlledParts) do
+            if p and p.Parent and not p.Anchored then
+                table.insert(list, p)
+            else
+                ControlledParts[p] = nil
+            end
+        end
+
+        local n = #list
+        for i, p in ipairs(list) do
+            local goalPos
+            if State.PartMode == "RING" then
+                local ang = OrbitAngle + (i / math.max(n, 1)) * math.pi * 2
+                local yBob = math.sin(OrbitAngle * 1.5 + i) * 1.2
+                goalPos = focusHRP.Position + Vector3.new(math.cos(ang) * State.PartRadius, 1.5 + yBob, math.sin(ang) * State.PartRadius)
+            elseif State.PartMode == "SWARM" then
+                local ang = OrbitAngle * 1.6 + i * 1.7
+                local rad = 2.2 + (i % 4) * 1.1
+                goalPos = focusHRP.Position + Vector3.new(math.cos(ang) * rad, (i % 3) * 1.4, math.sin(ang) * rad)
+            elseif State.PartMode == "LIFT" then
+                local wave = math.sin(os.clock() * 1.8 + i)
+                local h = (wave > 0) and (8 + (i % 5) * 2) or 1.5
+                local ang = i * 1.1
+                goalPos = focusHRP.Position + Vector3.new(math.cos(ang) * (State.PartRadius + 2), h, math.sin(ang) * (State.PartRadius + 2))
+            end
+
+            if goalPos then
+                local diff = goalPos - p.Position
+                pcall(function()
+                    p.AssemblyLinearVelocity = diff * 14 + Vector3.new(0, 2.5, 0)
+                    p.AssemblyAngularVelocity = Vector3.new(0, 6, 0)
+                end)
+            end
+        end
+    end
+
+    -- 3. อัปเดตหมวกบิน (Hat Drone)
+    if State.HatDroneMode ~= "NONE" and focusHRP and #DetachedHats > 0 then
+        local validHats = {}
+        for _, h in ipairs(DetachedHats) do
+            if h and h.Parent then table.insert(validHats, h) end
+        end
+        DetachedHats = validHats
+
+        local nh = #DetachedHats
+        for i, h in ipairs(DetachedHats) do
+            local goalCF
+            if State.HatDroneMode == "ORBIT" then
+                local ang = OrbitAngle * 1.3 + (i / math.max(nh, 1)) * math.pi * 2
+                local pos = focusHRP.Position + Vector3.new(math.cos(ang) * State.HatRadius, 2.2 + math.sin(OrbitAngle * 2 + i) * 0.6, math.sin(ang) * State.HatRadius)
+                goalCF = CFrame.lookAt(pos, focusHRP.Position + Vector3.new(0, 1.5, 0))
+            elseif State.HatDroneMode == "STARE" then
+                local spread = (i - (nh + 1) / 2) * 1.3
+                local pos = (focusHRP.CFrame * CFrame.new(spread, 1.8, -3.2)).Position
+                goalCF = CFrame.lookAt(pos, focusHRP.Position + Vector3.new(0, 1.5, 0))
+            elseif State.HatDroneMode == "TORNADO" then
+                local ang = OrbitAngle * 3.2 + i * 2.1
+                local rad = 1.6 + (i % 3) * 0.9
+                local yOff = 0.5 + ((os.clock() * 4 + i) % 4)
+                local pos = focusHRP.Position + Vector3.new(math.cos(ang) * rad, yOff, math.sin(ang) * rad)
+                goalCF = CFrame.new(pos) * CFrame.Angles(OrbitAngle * 2, OrbitAngle * 3, 0)
+            end
+
+            if goalCF then
+                pcall(function()
+                    h.AssemblyLinearVelocity = Vector3.new(0, 28, 0) -- กันหมวกร่วงตกพื้นใน FE
+                    h.CFrame = goalCF
+                end)
+            end
+        end
+    end
+end))
+
+-- สแกนหาของในแมพเป็นระยะตอนเปิด Telekinesis
+task.spawn(function()
+    while _G.__NonTPTroll_RunId == MY_RUN_ID do
+        if State.PartMode ~= "NONE" then
+            local _, myHRP = getMyChar()
+            local tHRP = getTargetHRP(findTargetPlayer())
+            local focusHRP = tHRP or myHRP
+            if focusHRP then
+                pcall(function() scanUnanchoredParts(focusHRP.Position) end)
+            end
+            task.wait(1.2)
+        else
+            task.wait(0.4)
+        end
+    end
+end)
+
+-- ลูปป่วน ClickDetector / ProximityPrompt
+task.spawn(function()
+    while _G.__NonTPTroll_RunId == MY_RUN_ID do
+        if State.MapSpam then
+            local _, myHRP = getMyChar()
+            local tHRP = getTargetHRP(findTargetPlayer())
+            local focusHRP = tHRP or myHRP
+            if focusHRP then
+                pcall(function() triggerMapInteractions(focusHRP.Position) end)
+            end
+            task.wait(0.35)
+        else
+            task.wait(0.35)
+        end
+    end
+end)
+
+-- รีเซ็ตสถานะตอนเกิดใหม่
+trackConn(LocalPlayer.CharacterAdded:Connect(function()
+    DetachedHats = {}
+    SavedHipHeight = nil
+    task.wait(0.5)
+    syncCameraSubject()
+end))
+
+switchTab("Tele")
+rebuildPlayerList()
+refreshStatus()
