@@ -1,0 +1,396 @@
+-- PixelTD Clean Hub v2 (+Insane Difficulty + Auto Map Scanner & Reward Tracker)
+-- Optimized for Delta Mobile
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local UserInputService = game:GetService("UserInputService")
+local VirtualUser = game:GetService("VirtualUser")
+
+local LocalPlayer = Players.LocalPlayer
+local Remotes = ReplicatedStorage:WaitForChild("PixelTDRemotes")
+
+local PartyOpen     = Remotes:WaitForChild("PartyOpen")
+local PartyLaunch   = Remotes:WaitForChild("PartyLaunch")
+local StartRun      = Remotes:WaitForChild("StartRun")
+local RunAction     = Remotes:WaitForChild("RunAction")
+local WaveCleared   = Remotes:WaitForChild("WaveCleared")
+local SaveRunResult = Remotes:WaitForChild("SaveRunResult")
+local RunRewards    = Remotes:FindFirstChild("RunRewards")
+
+-- ================= STATE =================
+local State = {
+    Mode       = "Story",
+    MapId      = "HollowLands",
+    MapTitle   = "HOLLOW LANDS",
+    Act        = 3,
+    Difficulty = "insane", -- ตั้งเริ่มต้นเป็น insane ให้เลย (กดเปลี่ยนในแท็บเลือกแมพได้)
+    UnitName   = "Magician",
+    MaxWaves   = 5,
+    Kills      = 54,
+
+    WaveDelay  = 0.1,
+    LoopDelay  = 0.25,
+    SkipPlace  = true,
+    SkipWaves  = false,
+
+    AutoFarm   = false,
+    AntiAFK    = true,
+
+    UnitId     = 0,
+    Rewards    = 0,
+    StartClock = 0,
+    LastRewardText = "ยังไม่มีข้อมูล (ลองกดฟาร์ม 1 รอบ)",
+    BestRun    = { label = "-", score = -1, text = "-" },
+}
+
+-- รายชื่อโหมดและความยาก (เพิ่ม insane แล้ว)
+local ModesList = {"Story", "Infinite", "Challenge", "Raid", "Legend"}
+local DiffsList = {"easy", "normal", "hard", "insane", "nightmare"}
+
+-- เก็บแมพแบบไม่ซ้ำ
+local MapsDB = {
+    { id = "HollowLands", title = "Hollow Lands", mode = "Story", waves = 5 }
+}
+local MapSeen = { ["HollowLands"] = true }
+
+local function registerMap(id, title, mode, waves)
+    if type(id) ~= "string" or id == "" or #id > 35 then return false end
+    if MapSeen[id] then return false end
+    MapSeen[id] = true
+    table.insert(MapsDB, {
+        id = id,
+        title = (type(title) == "string" and title ~= "") and title or id,
+        mode = mode or "Story",
+        waves = tonumber(waves) or 5
+    })
+    return true
+end
+
+local function registerMode(modeName)
+    if type(modeName) ~= "string" or modeName == "" or #modeName > 24 then return end
+    for _, m in ipairs(ModesList) do
+        if m == modeName then return end
+    end
+    table.insert(ModesList, modeName)
+end
+
+local function registerDiff(diffName)
+    if type(diffName) ~= "string" or diffName == "" or #diffName > 24 then return end
+    for _, d in ipairs(DiffsList) do
+        if d == diffName then return end
+    end
+    table.insert(DiffsList, diffName)
+end
+
+-- ================= AUTO-SCAN แมพจากตัวเกม =================
+local function scanGameMaps()
+    local found = 0
+
+    for _, inst in ipairs(ReplicatedStorage:GetDescendants()) do
+        local lname = string.lower(inst.Name)
+        if inst:IsA("Folder") and (lname == "maps" or lname == "stages" or lname == "worlds" or lname == "storymaps") then
+            for _, child in ipairs(inst:GetChildren()) do
+                if registerMap(child.Name, child.Name, "Story", 5) then
+                    found += 1
+                end
+            end
+        elseif inst:IsA("ModuleScript") and (
+            string.find(lname, "map") or
+            string.find(lname, "stage") or
+            string.find(lname, "world") or
+            string.find(lname, "story") or
+            string.find(lname, "mode")
+        ) then
+            local ok, data = pcall(require, inst)
+            if ok and type(data) == "table" then
+                for k, v in pairs(data) do
+                    if type(v) == "table" then
+                        local mapId = v.Id or v.id or v.MapId or v.Key or (type(k) == "string" and k)
+                        local mapTitle = v.Name or v.Title or v.DisplayName or mapId
+                        local waves = v.Waves or v.MaxWaves or (type(v.Waves) == "table" and #v.Waves)
+                        local mode = v.Mode or (string.find(lname, "raid") and "Raid") or "Story"
+                        if type(mapId) == "string" and (v.Acts or v.Waves or v.Name or v.Title or v.Difficulty or v.Rewards) then
+                            if registerMap(mapId, mapTitle, mode, waves) then
+                                found += 1
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return found
+end
+
+-- ================= ANTI-AFK =================
+LocalPlayer.Idled:Connect(function()
+    if State.AntiAFK then
+        pcall(function()
+            VirtualUser:CaptureController()
+            VirtualUser:ClickButton2(Vector2.new())
+        end)
+    end
+end)
+
+-- ================= GUI BASE =================
+local uiParent
+pcall(function()
+    uiParent = (gethui and gethui()) or game:GetService("CoreGui")
+end)
+if not uiParent then uiParent = LocalPlayer:WaitForChild("PlayerGui") end
+
+for _, name in ipairs({"PixelTD_DeltaHub", "PixelTD_CleanHubV2"}) do
+    local old = uiParent:FindFirstChild(name)
+    if old then old:Destroy() end
+end
+
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = "PixelTD_CleanHubV2"
+ScreenGui.ResetOnSpawn = false
+ScreenGui.Parent = uiParent
+
+local Colors = {
+    Bg       = Color3.fromRGB(18, 21, 30),
+    Card     = Color3.fromRGB(27, 32, 46),
+    CardDark = Color3.fromRGB(22, 26, 38),
+    Border   = Color3.fromRGB(52, 61, 86),
+    Text     = Color3.fromRGB(238, 242, 255),
+    SubText  = Color3.fromRGB(150, 162, 190),
+    Accent   = Color3.fromRGB(59, 130, 246),
+    Green    = Color3.fromRGB(34, 165, 95),
+    Red      = Color3.fromRGB(215, 65, 75),
+    Purple   = Color3.fromRGB(145, 70, 225),
+    Amber    = Color3.fromRGB(215, 145, 35),
+}
+
+local function addCorner(parent, radius)
+    local c = Instance.new("UICorner")
+    c.CornerRadius = UDim.new(0, radius or 8)
+    c.Parent = parent
+    return c
+end
+
+local function addStroke(parent, color, thickness)
+    local s = Instance.new("UIStroke")
+    s.Color = color or Colors.Border
+    s.Thickness = thickness or 1
+    s.Parent = parent
+    return s
+end
+
+local function makeDraggable(handle, target)
+    local dragging, dragInput, dragStart, startPos
+    handle.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            dragStart = input.Position
+            startPos = target.Position
+            input.Changed:Connect(function()
+                if input.UserInputState == Enum.UserInputState.End then dragging = false end
+            end)
+        end
+    end)
+    handle.InputChanged:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+            dragInput = input
+        end
+    end)
+    UserInputService.InputChanged:Connect(function(input)
+        if input == dragInput and dragging then
+            local delta = input.Position - dragStart
+            target.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+        end
+    end)
+end
+
+-- ปุ่มลอยเปิด/ปิดเมนู
+local ToggleBtn = Instance.new("TextButton")
+ToggleBtn.Size = UDim2.new(0, 50, 0, 50)
+ToggleBtn.Position = UDim2.new(0, 14, 0.22, 0)
+ToggleBtn.BackgroundColor3 = Colors.Card
+ToggleBtn.TextColor3 = Colors.Text
+ToggleBtn.Font = Enum.Font.GothamBold
+ToggleBtn.TextSize = 13
+ToggleBtn.Text = "PTD"
+ToggleBtn.Parent = ScreenGui
+addCorner(ToggleBtn, 25)
+addStroke(ToggleBtn, Colors.Accent, 2)
+makeDraggable(ToggleBtn, ToggleBtn)
+
+-- หน้าต่างหลัก
+local Main = Instance.new("Frame")
+Main.Size = UDim2.new(0, 330, 0, 310)
+Main.Position = UDim2.new(0.5, -165, 0.5, -155)
+Main.BackgroundColor3 = Colors.Bg
+Main.BorderSizePixel = 0
+Main.Parent = ScreenGui
+addCorner(Main, 12)
+addStroke(Main, Colors.Border, 1.5)
+
+-- Header
+local Header = Instance.new("Frame")
+Header.Size = UDim2.new(1, 0, 0, 36)
+Header.BackgroundColor3 = Colors.Card
+Header.BorderSizePixel = 0
+Header.Parent = Main
+addCorner(Header, 12)
+makeDraggable(Header, Main)
+
+local HeaderTitle = Instance.new("TextLabel")
+HeaderTitle.Size = UDim2.new(1, -50, 1, 0)
+HeaderTitle.Position = UDim2.new(0, 12, 0, 0)
+HeaderTitle.BackgroundTransparency = 1
+HeaderTitle.Text = "PixelTD Hub v2 (+Insane)"
+HeaderTitle.TextColor3 = Colors.Text
+HeaderTitle.Font = Enum.Font.GothamBold
+HeaderTitle.TextSize = 14
+HeaderTitle.TextXAlignment = Enum.TextXAlignment.Left
+HeaderTitle.Parent = Header
+
+local CloseBtn = Instance.new("TextButton")
+CloseBtn.Size = UDim2.new(0, 28, 0, 28)
+CloseBtn.Position = UDim2.new(1, -34, 0, 4)
+CloseBtn.BackgroundTransparency = 1
+CloseBtn.Text = "✕"
+CloseBtn.TextColor3 = Colors.SubText
+CloseBtn.Font = Enum.Font.GothamBold
+CloseBtn.TextSize = 15
+CloseBtn.Parent = Header
+
+ToggleBtn.MouseButton1Click:Connect(function() Main.Visible = not Main.Visible end)
+CloseBtn.MouseButton1Click:Connect(function() Main.Visible = false end)
+
+-- แถบ 3 แท็บ
+local TabBar = Instance.new("Frame")
+TabBar.Size = UDim2.new(1, -16, 0, 30)
+TabBar.Position = UDim2.new(0, 8, 0, 42)
+TabBar.BackgroundColor3 = Colors.CardDark
+TabBar.Parent = Main
+addCorner(TabBar, 8)
+
+local TabLayout = Instance.new("UIListLayout", TabBar)
+TabLayout.FillDirection = Enum.FillDirection.Horizontal
+TabLayout.Padding = UDim.new(0, 4)
+TabLayout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+TabLayout.VerticalAlignment = Enum.VerticalAlignment.Center
+
+local ContentHolder = Instance.new("Frame")
+ContentHolder.Size = UDim2.new(1, -16, 1, -84)
+ContentHolder.Position = UDim2.new(0, 8, 0, 78)
+ContentHolder.BackgroundTransparency = 1
+ContentHolder.Parent = Main
+
+local Pages = {}
+local TabBtns = {}
+
+local function createTab(id, title)
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.new(0.32, 0, 0, 24)
+    btn.BackgroundColor3 = Colors.CardDark
+    btn.TextColor3 = Colors.SubText
+    btn.Font = Enum.Font.GothamBold
+    btn.TextSize = 12
+    btn.Text = title
+    btn.Parent = TabBar
+    addCorner(btn, 6)
+
+    local page = Instance.new("ScrollingFrame")
+    page.Size = UDim2.new(1, 0, 1, 0)
+    page.BackgroundTransparency = 1
+    page.BorderSizePixel = 0
+    page.ScrollBarThickness = 3
+    page.AutomaticCanvasSize = Enum.AutomaticSize.Y
+    page.CanvasSize = UDim2.new(0, 0, 0, 0)
+    page.Visible = false
+    page.Parent = ContentHolder
+
+    local layout = Instance.new("UIListLayout", page)
+    layout.Padding = UDim.new(0, 7)
+    layout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+
+    Pages[id] = page
+    TabBtns[id] = btn
+    return page, btn
+end
+
+local function switchTab(activeId)
+    for id, page in pairs(Pages) do
+        local isAct = (id == activeId)
+        page.Visible = isAct
+        TabBtns[id].BackgroundColor3 = isAct and Colors.Accent or Colors.CardDark
+        TabBtns[id].TextColor3 = isAct and Color3.new(1, 1, 1) or Colors.SubText
+    end
+end
+
+local PageFarm, BtnFarm   = createTab("Farm", "ฟาร์ม")
+local PageMaps, BtnMaps   = createTab("Maps", "เลือกแมพ")
+local PageCfg,  BtnCfg    = createTab("Cfg",  "ตั้งค่า")
+
+BtnFarm.MouseButton1Click:Connect(function() switchTab("Farm") end)
+BtnMaps.MouseButton1Click:Connect(function() switchTab("Maps") end)
+BtnCfg.MouseButton1Click:Connect(function() switchTab("Cfg") end)
+
+-- ================= UI REFRESH REFS =================
+local SummaryLabel, StatusLabel, RewardInfoLabel, BestRunLabel
+local refreshMapSelectors
+
+local function updateSummary()
+    if SummaryLabel then
+        SummaryLabel.Text = string.format("%s  •  %s  •  Act %d  •  %s (%d เวฟ)",
+            State.Mode, State.MapId, State.Act, string.upper(State.Difficulty), State.MaxWaves)
+    end
+end
+
+local function setStatus(msg)
+    local rpm = 0
+    if State.StartClock > 0 and State.Rewards > 0 then
+        local mins = math.max((os.clock() - State.StartClock) / 60, 0.05)
+        rpm = math.floor(State.Rewards / mins)
+    end
+    if StatusLabel then
+        StatusLabel.Text = string.format("%s  |  รอบที่เข้า: %d (%d/นาที)", msg, State.Rewards, rpm)
+    end
+end
+
+-- ================= TAB 1: ฟาร์ม =================
+local SummaryCard = Instance.new("Frame")
+SummaryCard.Size = UDim2.new(1, -4, 0, 44)
+SummaryCard.BackgroundColor3 = Colors.Card
+SummaryCard.Parent = PageFarm
+addCorner(SummaryCard, 8)
+addStroke(SummaryCard, Colors.Border, 1)
+
+local SumTop = Instance.new("TextLabel")
+SumTop.Size = UDim2.new(1, -16, 0, 16)
+SumTop.Position = UDim2.new(0, 8, 0, 4)
+SumTop.BackgroundTransparency = 1
+SumTop.Text = "ด่านที่กำลังฟาร์ม"
+SumTop.TextColor3 = Colors.SubText
+SumTop.Font = Enum.Font.GothamMedium
+SumTop.TextSize = 10
+SumTop.TextXAlignment = Enum.TextXAlignment.Left
+SumTop.Parent = SummaryCard
+
+SummaryLabel = Instance.new("TextLabel")
+SummaryLabel.Size = UDim2.new(1, -16, 0, 20)
+SummaryLabel.Position = UDim2.new(0, 8, 0, 20)
+SummaryLabel.BackgroundTransparency = 1
+SummaryLabel.TextColor3 = Colors.Text
+SummaryLabel.Font = Enum.Font.GothamBold
+SummaryLabel.TextSize = 12
+SummaryLabel.TextXAlignment = Enum.TextXAlignment.Left
+SummaryLabel.TextTruncate = Enum.TextTruncate.AtEnd
+SummaryLabel.Parent = SummaryCard
+
+local FarmBtn = Instance.new("TextButton")
+FarmBtn.Size = UDim2.new(1, -4, 0, 40)
+FarmBtn.BackgroundColor3 = Colors.Green
+FarmBtn.TextColor3 = Color3.new(1, 1, 1)
+FarmBtn.Font = Enum.Font.GothamBold
+FarmBtn.TextSize = 14
+FarmBtn.Text = "▶  เริ่ม Auto Farm"
+FarmBtn.Parent = PageFarm
+addCorner(FarmBtn, 9)
+
+local SpeedRow = Instance.new("Frame")
+SpeedRow
