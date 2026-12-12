@@ -1,0 +1,2086 @@
+--[[
+====================================================================
+  Universal Remote Hub v1.2 (ใช้ได้กับทุกแมพ Roblox)
+  Optimized for Delta Mobile / Mobile & PC Executors
+====================================================================
+  วิธีใช้งานสั้นๆ:
+  1. รันสคริปต์แล้วกดปุ่มลอย "UNI" เพื่อเปิดเมนู
+  2. แท็บ ดักคำสั่ง: เล่นในเกม 1 รอบ แล้วกด + คิว (หรือเปิด อัดคิว)
+  3. แท็บ ยิงรัว/ลูป: ปรับหน่วงเวลา แล้วกดเริ่มยิงรัวตามคิว
+
+  เงื่อนไขต่อคำสั่ง (ไม่ผูกกับเกมไหน): เลือกชนิดที่แถวบน แล้วกด ⏳ ที่คำสั่ง
+    หน่วงเวลา / GUI โผล่ / GUI หาย / ข้อความบนจอ / วัตถุโผล่ / วัตถุหาย-ตาย
+    ศัตรูตายหมด / ค่าหรือข้อความเปลี่ยน / stat เพิ่ม
+  - HUD วัดผล: leaderstats + ชื่อ stat หรือ GUI ที่คุณเพิ่มเองในตั้งค่า (📊)
+    หยุดเองถ้าค่าไม่เพิ่มติดกันหลายรอบ
+  - Jitter สุ่มหน่วงเวลา, จำกัดจำนวนรอบ, หยุดเองเมื่อพลาดติดกัน
+====================================================================
+]]
+
+local Players             = game:GetService("Players")
+local ReplicatedStorage   = game:GetService("ReplicatedStorage")
+local UserInputService    = game:GetService("UserInputService")
+local VirtualUser         = game:GetService("VirtualUser")
+local TeleportService     = game:GetService("TeleportService")
+local GuiService          = game:GetService("GuiService")
+
+local LocalPlayer = Players.LocalPlayer
+
+-- ล้างตัวเก่าถ้ารันซ้ำ (คืนค่า Hook และลบ UI เก่าอย่างปลอดภัย)
+if _G.__UniRemoteHubCleanup then
+    pcall(_G.__UniRemoteHubCleanup)
+    _G.__UniRemoteHubCleanup = nil
+end
+
+-- ================= CONFIG & STATE =================
+local State = {
+    SpyEnabled      = true,
+    RecordMode      = false,
+    SafeMode        = true,    -- กันยิง Remote ชื่อเสี่ยงแบนโดยไม่ตั้งใจ
+    NoiseFilter     = true,    -- กรอง Remote ขยะ (Ping/Move/FPS ฯลฯ)
+    ListenIncoming  = false,   -- ดักข้อมูลฝั่งเซิร์ฟเวอร์ส่งกลับมา (SV->CL)
+    AntiAFK         = true,
+    AutoRejoin      = false,
+
+    AutoLoop        = false,
+    StepDelay       = 0.10,    -- หน่วงระหว่างแต่ละคำสั่งในคิว
+    LoopDelay       = 0.25,    -- หน่วงหลังจบครบ 1 รอบคิว
+    CycleCount      = 0,
+    StartClock      = 0,
+
+    -- v1.2
+    Jitter          = true,    -- สุ่มหน่วงเวลา +-30% ให้ไม่เป็นจังหวะตายตัว
+    MaxCycles       = 0,       -- 0 = ไม่จำกัดรอบ
+    MaxFails        = 5,       -- ยิงพลาด/หมดเวลาติดกันกี่ครั้งแล้วหยุดเอง
+    CondTimeout     = 15,      -- รอเงื่อนไขนานสุดกี่วินาทีต่อคำสั่ง
+    StopIfNoGain    = true,    -- หยุดเองถ้า leaderstats ไม่เพิ่ม
+    NoGainLimit     = 5,       -- ไม่เพิ่มติดกันกี่รอบถึงหยุด
+    ShowHud         = true,
+    CustomStats     = "",      -- ชื่อ stat/GUI ที่ใช้วัดเพิ่ม คั่นด้วย , (เผื่อเกมไม่มี leaderstats)
+
+    SpySearch       = "",
+    ScanSearch      = "",
+    MaxLogs         = 50,
+}
+
+-- คำต้องสงสัย (Honeypot / Anti-Cheat Traps)
+local TrapKeywords = {
+    "ban", "kick", "anticheat", "cheat", "exploit", "detect", "flag",
+    "punish", "loghack", "hack", "admin", "getadmin", "adminpanel",
+    "admincommand", "givegems", "addcurrency", "givereward", "giveunit",
+    "unlockall", "freegems", "infmoney", "devcommand", "moderator"
+}
+
+-- คำที่มักเป็น Remote ขยะ ยิงถี่ๆ ตลอดเวลา
+local DefaultNoise = {
+    "ping", "pong", "fps", "afk", "heartbeat", "keepalive", "synctime",
+    "mouse", "camera", "look", "rotate", "move", "walk", "footstep",
+    "typing", "chat", "cursor", "aim", "head", "tilt", "idle", "analytics"
+}
+
+local MutedNames = {}
+local SpyLogs    = {}  -- เก็บรายการที่ดักได้ล่าสุด
+local MacroQueue = {}  -- คิวคำสั่งสำหรับยิงรัว
+local IncomingConns = {}
+local ActiveConns   = {}
+
+-- สถานะของลูปรอบปัจจุบัน
+local Session = {
+    run     = 0,       -- เลขรอบการรันลูป (กัน thread เก่าวิ่งซ้อน)
+    base    = {},      -- leaderstats ตอนเริ่มลูป
+    last    = {},      -- leaderstats ตอนจบรอบก่อนหน้า
+    order   = {},      -- ลำดับชื่อ stat
+    noGain  = 0,       -- จำนวนรอบติดกันที่ stat ไม่เพิ่ม
+    counter = { fails = 0 },
+    testing = false,
+}
+
+-- ================= HELPER FUNCTIONS =================
+local function isTrapName(name)
+    local low = string.lower(tostring(name or ""))
+    for _, kw in ipairs(TrapKeywords) do
+        if string.find(low, kw, 1, true) then
+            return true
+        end
+    end
+    return false
+end
+
+local function isNoiseName(name)
+    if MutedNames[name] then return true end
+    if not State.NoiseFilter then return false end
+    local low = string.lower(tostring(name or ""))
+    for _, kw in ipairs(DefaultNoise) do
+        if low == kw or string.find(low, kw, 1, true) then
+            return true
+        end
+    end
+    return false
+end
+
+local function trim(s)
+    return string.match(tostring(s or ""), "^%s*(.-)%s*$")
+end
+
+local function copyClip(text)
+    local ok = pcall(function()
+        if setclipboard then
+            setclipboard(text)
+        elseif toclipboard then
+            toclipboard(text)
+        elseif set_clipboard then
+            set_clipboard(text)
+        elseif Clipboard and Clipboard.set then
+            Clipboard.set(text)
+        end
+    end)
+    return ok
+end
+
+-- แปลง Instance เป็นพาธ Lua ที่รันซ้ำได้จริง
+local function getLuaPath(inst)
+    if typeof(inst) ~= "Instance" then return "nil" end
+    if inst == game then return "game" end
+
+    local parts = {}
+    local cur = inst
+    local serviceNode = nil
+
+    while cur and cur ~= game do
+        if cur.Parent == game then
+            serviceNode = cur
+            break
+        end
+        table.insert(parts, 1, cur.Name)
+        cur = cur.Parent
+    end
+
+    local root = serviceNode and string.format('game:GetService(%q)', serviceNode.ClassName) or "game"
+    local out = root
+    for _, name in ipairs(parts) do
+        if string.match(name, "^[%a_][%w_]*$") then
+            out = out .. "." .. name
+        else
+            out = out .. string.format("[%q]", name)
+        end
+    end
+    return out
+end
+
+-- แปลงค่าเป็นข้อความอ่านง่าย / โค้ด Lua
+local function serializeLua(v, depth)
+    depth = depth or 0
+    local t = typeof(v)
+    if t == "nil" then
+        return "nil"
+    elseif t == "boolean" or t == "number" then
+        return tostring(v)
+    elseif t == "string" then
+        if #v > 80 then
+            return string.format("%q", v:sub(1, 80))
+        end
+        return string.format("%q", v)
+    elseif t == "Instance" then
+        return getLuaPath(v)
+    elseif t == "Vector3" then
+        return string.format("Vector3.new(%.3g, %.3g, %.3g)", v.X, v.Y, v.Z)
+    elseif t == "Vector2" then
+        return string.format("Vector2.new(%.3g, %.3g)", v.X, v.Y)
+    elseif t == "CFrame" then
+        local c = {v:GetComponents()}
+        for i = 1, #c do c[i] = string.format("%.3g", c[i]) end
+        return "CFrame.new(" .. table.concat(c, ", ") .. ")"
+    elseif t == "Color3" then
+        return string.format("Color3.new(%.3g, %.3g, %.3g)", v.R, v.G, v.B)
+    elseif t == "EnumItem" then
+        return tostring(v)
+    elseif t == "table" then
+        if depth >= 3 then return "{...}" end
+        local items = {}
+        local count = 0
+        local isArr = true
+        local idx = 1
+        for k in pairs(v) do
+            if k ~= idx then isArr = false; break end
+            idx += 1
+        end
+        for k, val in pairs(v) do
+            count += 1
+            if count > 16 then
+                table.insert(items, "--[[...]]")
+                break
+            end
+            if isArr then
+                table.insert(items, serializeLua(val, depth + 1))
+            else
+                local keyStr
+                if type(k) == "string" and string.match(k, "^[%a_][%w_]*$") then
+                    keyStr = k .. " = "
+                else
+                    keyStr = "[" .. serializeLua(k, depth + 1) .. "] = "
+                end
+                table.insert(items, keyStr .. serializeLua(val, depth + 1))
+            end
+        end
+        return "{" .. table.concat(items, ", ") .. "}"
+    end
+    return string.format("--[[%s]] nil", t)
+end
+
+local function formatArgsPreview(packed)
+    if not packed or packed.n == 0 then return "" end
+    local out = {}
+    for i = 1, packed.n do
+        table.insert(out, serializeLua(packed[i], 0))
+    end
+    local s = table.concat(out, ", ")
+    if #s > 110 then s = s:sub(1, 110) .. "..." end
+    return s
+end
+
+local function buildSingleCallCode(entry)
+    local path = getLuaPath(entry.remote)
+    local args = {}
+    if entry.packed and entry.packed.n > 0 then
+        for i = 1, entry.packed.n do
+            table.insert(args, serializeLua(entry.packed[i], 0))
+        end
+    end
+    return string.format("%s:%s(%s)", path, entry.method, table.concat(args, ", "))
+end
+
+-- ================= v1.2: CORE (เงื่อนไข + วัด stat) =================
+local function fmtNum(n)
+    local a = math.abs(n)
+    if a >= 1e9 then
+        return string.format("%.2fB", n / 1e9)
+    elseif a >= 1e6 then
+        return string.format("%.2fM", n / 1e6)
+    elseif a >= 1e4 then
+        return string.format("%.1fK", n / 1e3)
+    elseif n == math.floor(n) then
+        return string.format("%.0f", n)
+    end
+    return string.format("%.1f", n)
+end
+
+-- หน่วงเวลาแบบสุ่ม +-30%
+local rng = Random.new()
+local function jwait(t)
+    if not t or t <= 0 then return end
+    if State.Jitter then t = t * rng:NextNumber(0.7, 1.3) end
+    task.wait(t)
+end
+
+-- โค้ดชุดนี้เป็นต้นฉบับเดียว ใช้ทั้งในตัวฮับ และฝังลงสคริปต์ที่ก๊อปออกไป
+-- ไม่ผูกกับเกมใดเกมหนึ่ง: อ้างอิงด้วยชื่อ/ข้อความ/ค่า ที่ผู้ใช้กำหนดเท่านั้น
+local CORE_SRC = [==[
+local Cfg = ...
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local LP = Players.LocalPlayer
+local lower, find = string.lower, string.find
+
+local Core = {}
+
+local function trim(s)
+    return string.match(tostring(s or ""), "^%s*(.-)%s*$")
+end
+
+-- "1,234" / "1.2K" / "$5M" -> ตัวเลข (K/M/B/T ต้องไม่ตามด้วยตัวอักษร กันเคส "5 Kills")
+local Suffix = { k = 1e3, m = 1e6, b = 1e9, t = 1e12 }
+local function parseNum(s)
+    local num, suf, nxt = string.match(tostring(s or ""), "(%d[%d,]*%.?%d*)%s*([KkMmBbTt]?)(%a?)")
+    if not num then return nil end
+    num = tonumber((string.gsub(num, ",", "")))
+    if not num then return nil end
+    if suf ~= "" and nxt ~= "" then suf = "" end
+    return num * (Suffix[lower(suf)] or 1)
+end
+
+-- ---------- GUI ----------
+local function guiShown(o)
+    while o and o ~= game do
+        if o:IsA("GuiObject") and not o.Visible then return false end
+        if o:IsA("LayerCollector") and not o.Enabled then return false end
+        o = o.Parent
+    end
+    return true
+end
+
+local function playerGui()
+    return LP:FindFirstChild("PlayerGui")
+end
+
+local function anyGuiByName(name)
+    local pg = playerGui()
+    if not pg then return false end
+    local want = lower(name)
+    for _, o in ipairs(pg:GetDescendants()) do
+        if lower(o.Name) == want and guiShown(o) and not o:FindFirstAncestor("UniversalRemoteHub_UI") then
+            return true
+        end
+    end
+    return false
+end
+
+local function anyGuiText(text)
+    local pg = playerGui()
+    if not pg then return false end
+    local want = lower(text)
+    for _, o in ipairs(pg:GetDescendants()) do
+        if o:IsA("TextLabel") or o:IsA("TextButton") or o:IsA("TextBox") then
+            if find(lower(o.Text), want, 1, true) and guiShown(o) and not o:FindFirstAncestor("UniversalRemoteHub_UI") then
+                return true
+            end
+        end
+    end
+    return false
+end
+
+-- ---------- อ่านค่าอะไรก็ได้จากชื่อ ----------
+-- รูปแบบ: "Name" หรือ "Name:Attribute"  ค้นใน Player, PlayerGui, ReplicatedStorage, workspace
+local function readWatched(target)
+    local name, attr = string.match(target, "^(.-):(.+)$")
+    if not name then name = target end
+    local pg = playerGui()
+    local inst = LP:FindFirstChild(name, true)
+        or (pg and pg:FindFirstChild(name, true))
+        or ReplicatedStorage:FindFirstChild(name, true)
+        or workspace:FindFirstChild(name, true)
+    if not inst then return nil end
+    if attr then return tostring(inst:GetAttribute(attr)) end
+    if inst:IsA("ValueBase") then return tostring(inst.Value) end
+    if inst:IsA("TextLabel") or inst:IsA("TextButton") or inst:IsA("TextBox") then return inst.Text end
+    return nil
+end
+
+-- ---------- stat ที่ใช้วัดผล: leaderstats + ชื่อที่ผู้ใช้เพิ่มเอง ----------
+function Core.readStats()
+    local map, order = {}, {}
+    local ls = LP:FindFirstChild("leaderstats")
+    if ls then
+        for _, v in ipairs(ls:GetChildren()) do
+            if v:IsA("ValueBase") then
+                local ok, n = pcall(function() return tonumber(v.Value) end)
+                if ok and n then
+                    map[v.Name] = n
+                    table.insert(order, v.Name)
+                end
+            end
+        end
+    end
+    for piece in string.gmatch(Cfg.CustomStats or "", "[^,]+") do
+        local nm = trim(piece)
+        if nm ~= "" and map[nm] == nil then
+            local raw = readWatched(nm)
+            local n = raw and parseNum(raw)
+            if n then
+                map[nm] = n
+                table.insert(order, nm)
+            end
+        end
+    end
+    if #order == 0 then return nil end
+    return map, order
+end
+
+-- name ว่าง = รวมทุก stat
+function Core.statValue(name)
+    local cur = Core.readStats()
+    if not cur then return nil end
+    if name and name ~= "" then return cur[name] end
+    local sum = 0
+    for _, v in pairs(cur) do sum += v end
+    return sum
+end
+
+-- ---------- ตัวติดตามวัตถุใน workspace (สแกนครั้งเดียว แล้วฟัง DescendantAdded) ----------
+-- mode "obj": ชื่อตรงตัว (ไม่สนตัวพิมพ์)   mode "npc": Humanoid ที่ไม่ใช่ผู้เล่น (กรองชื่อโมเดลได้)
+local Watchers = {}
+
+function Core.closeWatchers()
+    for key, w in pairs(Watchers) do
+        for _, c in ipairs(w.conns) do pcall(function() c:Disconnect() end) end
+        Watchers[key] = nil
+    end
+end
+
+local function getWatch(mode, pattern)
+    local pat = lower(pattern or "")
+    local key = mode .. "|" .. pat
+    if Watchers[key] then return Watchers[key] end
+    local w = { set = {}, conns = {}, mode = mode }
+    Watchers[key] = w
+
+    local function consider(inst)
+        if mode == "npc" then
+            if inst:IsA("Humanoid") then
+                local model = inst.Parent
+                if model and (pat == "" or find(lower(model.Name), pat, 1, true)) then
+                    w.set[inst] = true
+                end
+            end
+        elseif lower(inst.Name) == pat then
+            w.set[inst] = true
+        end
+    end
+
+    table.insert(w.conns, workspace.DescendantAdded:Connect(consider))
+    local list = workspace:GetDescendants()
+    for i = 1, #list do
+        consider(list[i])
+        if i % 3000 == 0 then task.wait() end
+    end
+    return w
+end
+
+-- นับตัวที่ยัง "มีอยู่และยังไม่ตาย"
+local function presentCount(w)
+    local n = 0
+    for inst in pairs(w.set) do
+        if not inst:IsDescendantOf(workspace) then
+            w.set[inst] = nil
+        else
+            local alive = true
+            if w.mode == "npc" then
+                local model = inst.Parent
+                if inst.Health <= 0 or (model and Players:GetPlayerFromCharacter(model)) then
+                    alive = false
+                end
+            else
+                local hum = inst:FindFirstChildOfClass("Humanoid")
+                if hum and hum.Health <= 0 then alive = false end
+            end
+            if alive then n += 1 end
+        end
+    end
+    return n
+end
+
+-- ---------- เงื่อนไข ----------
+local HeavyGui = { gui_show = true, gui_hide = true, gui_text = true }
+
+-- จดค่าตั้งต้นก่อนยิงคำสั่ง
+function Core.baseline(cond)
+    local b = { seen = false, val = nil, stat = nil, t0 = os.clock() }
+    local k, t = cond.kind, cond.target or ""
+    if k == "obj_gone" then
+        b.seen = presentCount(getWatch("obj", t)) > 0
+    elseif k == "obj_appear" then
+        getWatch("obj", t)
+    elseif k == "npc_zero" then
+        b.seen = presentCount(getWatch("npc", t)) > 0
+    elseif k == "changed" then
+        b.val = readWatched(t)
+    elseif k == "stat_up" then
+        b.stat = Core.statValue(t)
+    end
+    return b
+end
+
+local function condMet(cond, b)
+    local k, t = cond.kind, cond.target or ""
+    if k == "gui_show" then
+        return anyGuiByName(t)
+    elseif k == "gui_hide" then
+        -- ต้องเคยเห็นมันก่อนถึงนับว่าหาย (ถ้าไม่เคยโผล่เลยใน 1.5 วิ ถือว่าหายไปแล้ว)
+        if anyGuiByName(t) then
+            b.seen = true
+            return false
+        end
+        return b.seen or (os.clock() - (b.t0 or 0)) > 1.5
+    elseif k == "gui_text" then
+        return anyGuiText(t)
+    elseif k == "obj_appear" then
+        return presentCount(getWatch("obj", t)) > 0
+    elseif k == "obj_gone" then
+        local n = presentCount(getWatch("obj", t))
+        if n > 0 then b.seen = true end
+        return b.seen and n == 0
+    elseif k == "npc_zero" then
+        local n = presentCount(getWatch("npc", t))
+        if n > 0 then b.seen = true end
+        return b.seen and n == 0
+    elseif k == "changed" then
+        local v = readWatched(t)
+        return v ~= nil and v ~= b.val
+    elseif k == "stat_up" then
+        local v = Core.statValue(t)
+        return v ~= nil and b.stat ~= nil and v > b.stat
+    end
+    return true
+end
+
+-- รอจนเงื่อนไขเป็นจริง คืน true / false (หมดเวลา หรือถูกยกเลิก)
+function Core.waitCond(cond, b, shouldContinue)
+    local t0 = os.clock()
+    b.t0 = t0
+    if cond.kind == "wait" then
+        local secs = tonumber(cond.target) or 0
+        if Cfg.Jitter then secs = secs * (0.8 + math.random() * 0.4) end
+        while shouldContinue() and os.clock() - t0 < secs do
+            task.wait(0.1)
+        end
+        return shouldContinue()
+    end
+    local interval = HeavyGui[cond.kind] and 0.3 or 0.15
+    while shouldContinue() do
+        local ok, met = pcall(condMet, cond, b)
+        if not ok then Core.lastErr = tostring(met) end
+        if ok and met then return true end
+        if os.clock() - t0 >= Cfg.CondTimeout then return false end
+        task.wait(interval)
+    end
+    return false
+end
+
+return Core
+]==]
+
+-- โหลด CORE เข้าฮับ (ต้องมี loadstring ใน executor)
+local Core, CoreOk, CoreErr = nil, false, nil
+do
+    local chunk, cerr
+    if loadstring then chunk, cerr = loadstring(CORE_SRC) end
+    if chunk then
+        local ok, res = pcall(chunk, State)
+        if ok and type(res) == "table" then
+            Core, CoreOk = res, true
+        else
+            CoreErr = tostring(res)
+        end
+    else
+        CoreErr = tostring(cerr or "ไม่มี loadstring")
+    end
+end
+if not Core then
+    Core = {
+        readStats     = function() return nil end,
+        statValue     = function() return nil end,
+        baseline      = function() return {} end,
+        waitCond      = function() return true end,
+        closeWatchers = function() end,
+    }
+end
+
+local function readStats()
+    local map, order = Core.readStats()
+    if map then Session.order = order end
+    return map
+end
+
+-- ชนิดเงื่อนไขที่เลือกได้ (ปุ่มเลือกชนิดในแท็บลูป)
+local PickKinds = { "wait", "gui_show", "gui_hide", "gui_text", "obj_appear", "obj_gone", "npc_zero", "changed", "stat_up" }
+
+local CondLabels = {
+    wait       = "หน่วงเวลา",
+    gui_show   = "รอ GUI โผล่",
+    gui_hide   = "รอ GUI หาย",
+    gui_text   = "รอข้อความบนจอ",
+    obj_appear = "รอวัตถุโผล่",
+    obj_gone   = "รอวัตถุหาย/ตาย",
+    npc_zero   = "รอศัตรูตายหมด",
+    changed    = "รอค่า/ข้อความเปลี่ยน",
+    stat_up    = "รอ stat เพิ่ม",
+}
+
+local CondNeedsTarget = {
+    wait = true, gui_show = true, gui_hide = true, gui_text = true,
+    obj_appear = true, obj_gone = true, changed = true,
+}
+
+local CondHints = {
+    wait       = "⏱ จำนวนวินาที เช่น 30",
+    gui_show   = "🎯 ชื่อ GUI ที่จะโผล่ เช่น Reward",
+    gui_hide   = "🎯 ชื่อ GUI ที่จะหาย เช่น Loading",
+    gui_text   = "🎯 ข้อความที่ต้องเจอบนจอ เช่น Victory",
+    obj_appear = "🎯 ชื่อวัตถุ/ศัตรู (ตรงตัว) เช่น Boss",
+    obj_gone   = "🎯 ชื่อวัตถุ/บอส (ตรงตัว) เช่น Boss",
+    npc_zero   = "🎯 กรองชื่อศัตรู (เว้นว่าง = ทุกตัว)",
+    changed    = "🎯 ชื่อค่า หรือ ชื่อ:Attribute เช่น Wave",
+    stat_up    = "🎯 ชื่อ stat (เว้นว่าง = ทุกตัว)",
+}
+
+local function describeCond(c)
+    local label = CondLabels[c.kind] or c.kind
+    if c.kind == "wait" then
+        return label .. " " .. c.target .. "s"
+    elseif c.target ~= "" then
+        return label .. " '" .. c.target .. "'"
+    end
+    return label .. " (ทั้งหมด)"
+end
+
+-- ================= EXPORT =================
+local function buildQueueExportCode()
+    local anyCond = false
+    for _, it in ipairs(MacroQueue) do
+        if it.cond then anyCond = true; break end
+    end
+
+    local lines = {
+        "-- Generated by Universal Remote Hub v1.2",
+        "_G.AutoRemoteLoop = true  -- ตั้งเป็น false เพื่อหยุด",
+        "local StepDelay = " .. string.format("%.2f", State.StepDelay),
+        "local LoopDelay = " .. string.format("%.2f", State.LoopDelay),
+        "local Jitter = " .. tostring(State.Jitter),
+        "local MaxCycles = " .. string.format("%.0f", State.MaxCycles),
+        "local rng = Random.new()",
+        "local function jwait(t) if t > 0 then task.wait(Jitter and t * rng:NextNumber(0.7, 1.3) or t) end end",
+        "",
+    }
+    if anyCond then
+        table.insert(lines, string.format(
+            "local Core = (function(...)\n%s\nend)({ CondTimeout = %.0f, CustomStats = %q, Jitter = %s })",
+            CORE_SRC, State.CondTimeout, State.CustomStats, tostring(State.Jitter)))
+        table.insert(lines, "local function alive() return _G.AutoRemoteLoop end")
+        table.insert(lines, "")
+    end
+
+    table.insert(lines, "task.spawn(function()")
+    table.insert(lines, "    local cycles = 0")
+    table.insert(lines, "    while _G.AutoRemoteLoop do")
+    for i, item in ipairs(MacroQueue) do
+        table.insert(lines, "        -- Step " .. i .. ": " .. item.name)
+        local call = buildSingleCallCode(item)
+        if item.cond then
+            table.insert(lines, "        do")
+            table.insert(lines, string.format("            local c = { kind = %q, target = %q }", item.cond.kind, item.cond.target))
+            table.insert(lines, "            local b = Core.baseline(c)")
+            table.insert(lines, "            pcall(function() " .. call .. " end)")
+            table.insert(lines, "            Core.waitCond(c, b, alive)")
+            table.insert(lines, "        end")
+        else
+            table.insert(lines, "        pcall(function() " .. call .. " end)")
+        end
+        if i < #MacroQueue then
+            table.insert(lines, "        jwait(StepDelay)")
+        end
+    end
+    table.insert(lines, "        cycles = cycles + 1")
+    table.insert(lines, "        if MaxCycles > 0 and cycles >= MaxCycles then")
+    table.insert(lines, "            _G.AutoRemoteLoop = false")
+    table.insert(lines, "            break")
+    table.insert(lines, "        end")
+    table.insert(lines, "        jwait(LoopDelay)")
+    table.insert(lines, "    end")
+    if anyCond then
+        table.insert(lines, "    Core.closeWatchers()")
+    end
+    table.insert(lines, "end)")
+    return table.concat(lines, "\n")
+end
+
+-- ยิง Remote 1 ครั้ง (รองรับทั้ง RemoteEvent, UnreliableRemoteEvent, RemoteFunction)
+local function executeEntry(entry)
+    if not entry or not entry.remote or not entry.remote.Parent then
+        return false, "Remote ไม่อยู่ในเกมแล้ว"
+    end
+    if State.SafeMode and isTrapName(entry.name) then
+        return false, "ถูกบล็อกโดย Safe Mode (ชื่อเสี่ยงแบน)"
+    end
+
+    local packed = entry.packed or { n = 0 }
+    local ok, r1, r2 = pcall(function()
+        if entry.method == "InvokeServer" then
+            return entry.remote:InvokeServer(table.unpack(packed, 1, packed.n))
+        else
+            entry.remote:FireServer(table.unpack(packed, 1, packed.n))
+            return "OK"
+        end
+    end)
+
+    if ok then
+        if entry.method == "InvokeServer" then
+            return true, serializeLua(r1, 0) .. (r2 ~= nil and (" | " .. serializeLua(r2, 0)) or "")
+        end
+        return true, "ยิงสำเร็จ"
+    else
+        return false, tostring(r1)
+    end
+end
+
+-- ================= v1.2: ตัวรันคิว =================
+-- ยิง 1 คำสั่ง แล้วรอเงื่อนไข (ถ้ามี) คืน true/false และเหตุผล
+local function runStep(item, shouldContinue)
+    local cond = item.cond
+    local base = nil
+    if cond then
+        local okb, b = pcall(Core.baseline, cond)
+        base = (okb and type(b) == "table") and b or { seen = false }
+        if not shouldContinue() then return false, "ยกเลิก" end
+    end
+
+    local ok, res = executeEntry(item)
+    if not ok then
+        return false, item.name .. ": " .. tostring(res)
+    end
+
+    if cond then
+        Core.lastErr = nil
+        if not Core.waitCond(cond, base, shouldContinue) then
+            if not shouldContinue() then return false, "ยกเลิก" end
+            local extra = Core.lastErr and (" | error: " .. Core.lastErr) or ""
+            return false, item.name .. ": หมดเวลารอ (" .. describeCond(cond) .. ")" .. extra
+        end
+    end
+    return true
+end
+
+-- วน 1 รอบคิว คืน false เมื่อถูกยกเลิก หรือพลาดติดกันถึง MaxFails
+local function runCycle(shouldContinue, counter)
+    for i = 1, #MacroQueue do
+        if not shouldContinue() then return false, "ยกเลิก" end
+        local item = MacroQueue[i]
+        if item then
+            local ok, why = runStep(item, shouldContinue)
+            if not shouldContinue() then return false, "ยกเลิก" end
+            if ok then
+                counter.fails = 0
+            else
+                counter.fails += 1
+                counter.last = why
+                if counter.fails >= State.MaxFails then
+                    return false, why
+                end
+            end
+            if i < #MacroQueue then
+                jwait(State.StepDelay)
+            end
+        end
+    end
+    return true
+end
+
+-- ================= ANTI-AFK & AUTO-REJOIN =================
+table.insert(ActiveConns, LocalPlayer.Idled:Connect(function()
+    if State.AntiAFK then
+        pcall(function()
+            VirtualUser:CaptureController()
+            VirtualUser:ClickButton2(Vector2.new())
+        end)
+    end
+end))
+
+pcall(function()
+    table.insert(ActiveConns, GuiService.ErrorMessageChanged:Connect(function(msg)
+        if State.AutoRejoin and msg and msg ~= "" then
+            task.wait(2)
+            pcall(function()
+                TeleportService:Teleport(game.PlaceId, LocalPlayer)
+            end)
+        end
+    end))
+end)
+
+-- ================= GUI CREATION (MOBILE-FIRST) =================
+local uiParent
+pcall(function() uiParent = (gethui and gethui()) or game:GetService("CoreGui") end)
+if not uiParent then uiParent = LocalPlayer:WaitForChild("PlayerGui") end
+
+local oldUI = uiParent:FindFirstChild("UniversalRemoteHub_UI")
+if oldUI then oldUI:Destroy() end
+
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = "UniversalRemoteHub_UI"
+ScreenGui.ResetOnSpawn = false
+ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+ScreenGui.DisplayOrder = 999
+ScreenGui.Parent = uiParent
+
+local C = {
+    Bg      = Color3.fromRGB(15, 18, 26),
+    Card    = Color3.fromRGB(24, 29, 43),
+    Dark    = Color3.fromRGB(19, 23, 34),
+    Border  = Color3.fromRGB(52, 62, 88),
+    Text    = Color3.fromRGB(240, 244, 255),
+    Sub     = Color3.fromRGB(150, 164, 192),
+    Blue    = Color3.fromRGB(59, 130, 246),
+    Green   = Color3.fromRGB(34, 165, 95),
+    Red     = Color3.fromRGB(215, 65, 75),
+    Orange  = Color3.fromRGB(230, 145, 40),
+    Purple  = Color3.fromRGB(135, 85, 225),
+    Cyan    = Color3.fromRGB(35, 175, 200),
+}
+
+local function addCorner(p, r)
+    local u = Instance.new("UICorner")
+    u.CornerRadius = UDim.new(0, r or 8)
+    u.Parent = p
+    return u
+end
+
+local function addStroke(p, col, th)
+    local s = Instance.new("UIStroke")
+    s.Color = col or C.Border
+    s.Thickness = th or 1
+    s.Parent = p
+    return s
+end
+
+local function makeDraggable(handle, target)
+    local dragging, dragInput, dragStart, startPos
+    handle.InputBegan:Connect(function(inp)
+        if inp.UserInputType == Enum.UserInputType.MouseButton1 or inp.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            dragStart = inp.Position
+            startPos = target.Position
+            inp.Changed:Connect(function()
+                if inp.UserInputState == Enum.UserInputState.End then dragging = false end
+            end)
+        end
+    end)
+    handle.InputChanged:Connect(function(inp)
+        if inp.UserInputType == Enum.UserInputType.MouseMovement or inp.UserInputType == Enum.UserInputType.Touch then
+            dragInput = inp
+        end
+    end)
+    table.insert(ActiveConns, UserInputService.InputChanged:Connect(function(inp)
+        if inp == dragInput and dragging then
+            local d = inp.Position - dragStart
+            target.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+        end
+    end))
+end
+
+-- ปุ่มลอยเปิด/ปิดเมนู
+local ToggleBtn = Instance.new("TextButton")
+ToggleBtn.Size = UDim2.new(0, 48, 0, 48)
+ToggleBtn.Position = UDim2.new(0, 14, 0.24, 0)
+ToggleBtn.BackgroundColor3 = C.Card
+ToggleBtn.TextColor3 = C.Text
+ToggleBtn.Font = Enum.Font.GothamBold
+ToggleBtn.TextSize = 12
+ToggleBtn.Text = "UNI"
+ToggleBtn.Parent = ScreenGui
+addCorner(ToggleBtn, 24)
+addStroke(ToggleBtn, C.Blue, 2)
+makeDraggable(ToggleBtn, ToggleBtn)
+
+-- หน้าต่างหลัก
+local Main = Instance.new("Frame")
+Main.Size = UDim2.new(0, 355, 0, 350)
+Main.Position = UDim2.new(0.5, -177, 0.5, -175)
+Main.BackgroundColor3 = C.Bg
+Main.BorderSizePixel = 0
+Main.Parent = ScreenGui
+addCorner(Main, 12)
+addStroke(Main, C.Border, 1.5)
+
+-- Header
+local Header = Instance.new("Frame")
+Header.Size = UDim2.new(1, 0, 0, 34)
+Header.BackgroundColor3 = C.Card
+Header.BorderSizePixel = 0
+Header.Parent = Main
+addCorner(Header, 12)
+makeDraggable(Header, Main)
+
+local HeaderTitle = Instance.new("TextLabel")
+HeaderTitle.Size = UDim2.new(1, -44, 1, 0)
+HeaderTitle.Position = UDim2.new(0, 12, 0, 0)
+HeaderTitle.BackgroundTransparency = 1
+HeaderTitle.Text = "Universal Remote Hub v1.2 (ใช้ได้ทุกแมพ)"
+HeaderTitle.TextColor3 = C.Text
+HeaderTitle.Font = Enum.Font.GothamBold
+HeaderTitle.TextSize = 12
+HeaderTitle.TextXAlignment = Enum.TextXAlignment.Left
+HeaderTitle.Parent = Header
+
+local CloseBtn = Instance.new("TextButton")
+CloseBtn.Size = UDim2.new(0, 28, 0, 28)
+CloseBtn.Position = UDim2.new(1, -32, 0, 3)
+CloseBtn.BackgroundTransparency = 1
+CloseBtn.Text = "✕"
+CloseBtn.TextColor3 = C.Sub
+CloseBtn.Font = Enum.Font.GothamBold
+CloseBtn.TextSize = 15
+CloseBtn.Parent = Header
+
+ToggleBtn.MouseButton1Click:Connect(function() Main.Visible = not Main.Visible end)
+CloseBtn.MouseButton1Click:Connect(function() Main.Visible = false end)
+
+-- แถบสถานะด้านบน
+local StatusBar = Instance.new("TextLabel")
+StatusBar.Size = UDim2.new(1, -16, 0, 22)
+StatusBar.Position = UDim2.new(0, 8, 0, 38)
+StatusBar.BackgroundColor3 = C.Dark
+StatusBar.TextColor3 = Color3.fromRGB(120, 235, 165)
+StatusBar.Font = Enum.Font.GothamBold
+StatusBar.TextSize = 10
+StatusBar.TextXAlignment = Enum.TextXAlignment.Left
+StatusBar.TextTruncate = Enum.TextTruncate.AtEnd
+StatusBar.Text = " พร้อมดักคำสั่ง! ลองกดปุ่มในเกมเพื่อจับ Remote"
+StatusBar.Parent = Main
+addCorner(StatusBar, 6)
+
+local function setStatus(msg, col)
+    StatusBar.Text = " " .. tostring(msg)
+    StatusBar.TextColor3 = col or Color3.fromRGB(120, 235, 165)
+end
+
+-- HUD วัด leaderstats (ลากย้ายได้ แยกจากเมนูหลัก)
+local Hud = Instance.new("Frame")
+Hud.Size = UDim2.new(0, 250, 0, 40)
+Hud.Position = UDim2.new(0.5, -125, 0, 8)
+Hud.BackgroundColor3 = C.Card
+Hud.BackgroundTransparency = 0.1
+Hud.Active = true
+Hud.Visible = false
+Hud.Parent = ScreenGui
+addCorner(Hud, 8)
+addStroke(Hud, C.Cyan, 1)
+makeDraggable(Hud, Hud)
+
+local HudLabel = Instance.new("TextLabel")
+HudLabel.Size = UDim2.new(1, -10, 1, -4)
+HudLabel.Position = UDim2.new(0, 5, 0, 2)
+HudLabel.BackgroundTransparency = 1
+HudLabel.TextColor3 = C.Text
+HudLabel.Font = Enum.Font.GothamBold
+HudLabel.TextSize = 10
+HudLabel.TextWrapped = true
+HudLabel.TextXAlignment = Enum.TextXAlignment.Left
+HudLabel.Text = "รอเริ่มลูป..."
+HudLabel.Parent = Hud
+
+local function updateHud()
+    local cur = readStats()
+    if not cur then
+        HudLabel.Text = "ไม่พบ stat ที่วัดได้\nใส่ชื่อ stat/GUI ในตั้งค่า 📊 เพื่อวัดผล"
+        return
+    end
+    local mins = math.max((os.clock() - State.StartClock) / 60, 0.05)
+    local rows = {}
+    for _, name in ipairs(Session.order) do
+        local v = cur[name]
+        if v then
+            table.insert(rows, { name = name, v = v, d = v - (Session.base[name] or v) })
+        end
+    end
+    table.sort(rows, function(a, b) return math.abs(a.d) > math.abs(b.d) end)
+
+    local parts = {}
+    for i = 1, math.min(2, #rows) do
+        local r = rows[i]
+        table.insert(parts, string.format("%s %s (%s%s)", r.name, fmtNum(r.v), r.d >= 0 and "+" or "-", fmtNum(math.abs(r.d))))
+    end
+    local top = rows[1]
+    local rate = top and math.floor(top.d / mins) or 0
+    local warn = ""
+    if Session.noGain > 0 then
+        warn = " | ⚠ ไม่เพิ่ม " .. Session.noGain .. " รอบ"
+    end
+    HudLabel.Text = table.concat(parts, "  ·  ") .. "\n" .. string.format("%s/นาที | รอบ %d%s", fmtNum(rate), State.CycleCount, warn)
+end
+
+-- แถบ 4 แท็บ
+local TabBar = Instance.new("Frame")
+TabBar.Size = UDim2.new(1, -16, 0, 28)
+TabBar.Position = UDim2.new(0, 8, 0, 64)
+TabBar.BackgroundColor3 = C.Dark
+TabBar.Parent = Main
+addCorner(TabBar, 8)
+
+local tbLayout = Instance.new("UIListLayout", TabBar)
+tbLayout.FillDirection = Enum.FillDirection.Horizontal
+tbLayout.Padding = UDim.new(0, 4)
+tbLayout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+tbLayout.VerticalAlignment = Enum.VerticalAlignment.Center
+
+local ContentHolder = Instance.new("Frame")
+ContentHolder.Size = UDim2.new(1, -16, 1, -102)
+ContentHolder.Position = UDim2.new(0, 8, 0, 96)
+ContentHolder.BackgroundTransparency = 1
+ContentHolder.Parent = Main
+
+local Pages, TabBtns = {}, {}
+local function createTab(id, title)
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.new(0.238, 0, 0, 22)
+    btn.BackgroundColor3 = C.Dark
+    btn.TextColor3 = C.Sub
+    btn.Font = Enum.Font.GothamBold
+    btn.TextSize = 10
+    btn.Text = title
+    btn.Parent = TabBar
+    addCorner(btn, 6)
+
+    local page = Instance.new("Frame")
+    page.Size = UDim2.new(1, 0, 1, 0)
+    page.BackgroundTransparency = 1
+    page.Visible = false
+    page.Parent = ContentHolder
+
+    Pages[id] = page
+    TabBtns[id] = btn
+    return page, btn
+end
+
+local function switchTab(activeId)
+    for id, page in pairs(Pages) do
+        local on = (id == activeId)
+        page.Visible = on
+        TabBtns[id].BackgroundColor3 = on and C.Blue or C.Dark
+        TabBtns[id].TextColor3 = on and Color3.new(1, 1, 1) or C.Sub
+    end
+end
+
+local PageSpy,  BtnSpy  = createTab("Spy",  "ดักคำสั่ง")
+local PageLoop, BtnLoop = createTab("Loop", "ยิงรัว/ลูป")
+local PageScan, BtnScan = createTab("Scan", "สแกนแมพ")
+local PageCfg,  BtnCfg  = createTab("Cfg",  "ตั้งค่า")
+
+BtnSpy.MouseButton1Click:Connect(function() switchTab("Spy") end)
+BtnLoop.MouseButton1Click:Connect(function() switchTab("Loop") end)
+BtnScan.MouseButton1Click:Connect(function() switchTab("Scan") end)
+BtnCfg.MouseButton1Click:Connect(function() switchTab("Cfg") end)
+
+local refreshSpyUI, refreshQueueUI, refreshScanUI
+
+-- ================= TAB 1: ดักคำสั่ง (REMOTE SPY) =================
+local SpyTop = Instance.new("Frame")
+SpyTop.Size = UDim2.new(1, 0, 0, 28)
+SpyTop.BackgroundTransparency = 1
+SpyTop.Parent = PageSpy
+
+local stLayout = Instance.new("UIListLayout", SpyTop)
+stLayout.FillDirection = Enum.FillDirection.Horizontal
+stLayout.Padding = UDim.new(0, 4)
+
+local function mkSmallBtn(parent, txt, wScale, col)
+    local b = Instance.new("TextButton")
+    b.Size = UDim2.new(wScale, -3, 1, 0)
+    b.BackgroundColor3 = col
+    b.TextColor3 = Color3.new(1, 1, 1)
+    b.Font = Enum.Font.GothamBold
+    b.TextSize = 10
+    b.Text = txt
+    b.Parent = parent
+    addCorner(b, 6)
+    return b
+end
+
+local SpyToggleBtn = mkSmallBtn(SpyTop, "⏸ ดักอยู่: ON", 0.31, C.Green)
+local RecBtn       = mkSmallBtn(SpyTop, "● อัดคิว: OFF", 0.35, C.Card)
+local ClearSpyBtn  = mkSmallBtn(SpyTop, "ล้าง Log", 0.18, C.Red)
+local CopyLogBtn   = mkSmallBtn(SpyTop, "ก๊อป", 0.16, C.Blue)
+
+local SpySearchBox = Instance.new("TextBox")
+SpySearchBox.Size = UDim2.new(1, 0, 0, 26)
+SpySearchBox.Position = UDim2.new(0, 0, 0, 33)
+SpySearchBox.BackgroundColor3 = C.Dark
+SpySearchBox.TextColor3 = C.Text
+SpySearchBox.PlaceholderColor3 = C.Sub
+SpySearchBox.PlaceholderText = "🔍 ค้นหาชื่อ Remote ที่ดักได้..."
+SpySearchBox.Text = ""
+SpySearchBox.Font = Enum.Font.Gotham
+SpySearchBox.TextSize = 11
+SpySearchBox.ClearTextOnFocus = false
+SpySearchBox.TextXAlignment = Enum.TextXAlignment.Left
+SpySearchBox.Parent = PageSpy
+addCorner(SpySearchBox, 6)
+addStroke(SpySearchBox, C.Border, 1)
+
+local SpyScroll = Instance.new("ScrollingFrame")
+SpyScroll.Size = UDim2.new(1, 0, 1, -64)
+SpyScroll.Position = UDim2.new(0, 0, 0, 64)
+SpyScroll.BackgroundTransparency = 1
+SpyScroll.BorderSizePixel = 0
+SpyScroll.ScrollBarThickness = 3
+SpyScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+SpyScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+SpyScroll.Parent = PageSpy
+
+local spyListLayout = Instance.new("UIListLayout", SpyScroll)
+spyListLayout.Padding = UDim.new(0, 5)
+spyListLayout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+
+SpyToggleBtn.MouseButton1Click:Connect(function()
+    State.SpyEnabled = not State.SpyEnabled
+    SpyToggleBtn.BackgroundColor3 = State.SpyEnabled and C.Green or C.Card
+    SpyToggleBtn.Text = State.SpyEnabled and "⏸ ดักอยู่: ON" or "▶ หยุดดัก: OFF"
+    setStatus(State.SpyEnabled and "เปิดการดักคำสั่งแล้ว" or "พักการดักคำสั่ง")
+end)
+
+RecBtn.MouseButton1Click:Connect(function()
+    State.RecordMode = not State.RecordMode
+    RecBtn.BackgroundColor3 = State.RecordMode and C.Red or C.Card
+    RecBtn.Text = State.RecordMode and "● กำลังอัดคิว!" or "● อัดคิว: OFF"
+    setStatus(State.RecordMode and "กำลังอัด! เล่นในเกม 1 รอบแล้วกดปิด" or "หยุดอัดคิว (มี " .. #MacroQueue .. " คำสั่งในคิว)", State.RecordMode and C.Orange or nil)
+end)
+
+ClearSpyBtn.MouseButton1Click:Connect(function()
+    SpyLogs = {}
+    refreshSpyUI()
+    setStatus("ล้างรายการดักแล้ว")
+end)
+
+CopyLogBtn.MouseButton1Click:Connect(function()
+    local out = {}
+    for _, item in ipairs(SpyLogs) do
+        table.insert(out, string.format("[%s] %s", item.dir, buildSingleCallCode(item)))
+    end
+    copyClip(table.concat(out, "\n"))
+    setStatus("คัดลอก Log " .. #out .. " บรรทัดแล้ว!")
+end)
+
+SpySearchBox:GetPropertyChangedSignal("Text"):Connect(function()
+    State.SpySearch = string.lower(SpySearchBox.Text)
+    refreshSpyUI()
+end)
+
+local function addToQueue(entry)
+    if State.SafeMode and isTrapName(entry.name) then
+        setStatus("บล็อกเข้าคิว: " .. entry.name .. " (ชื่อเสี่ยงแบน)", C.Red)
+        return
+    end
+    table.insert(MacroQueue, {
+        remote  = entry.remote,
+        name    = entry.name,
+        method  = entry.method,
+        packed  = entry.packed,
+        preview = entry.preview,
+        cond    = nil,
+    })
+    BtnLoop.Text = "ยิงรัว (" .. #MacroQueue .. ")"
+    refreshQueueUI()
+    setStatus("เพิ่มเข้าคิวแล้ว: " .. entry.name .. " (#" .. #MacroQueue .. ")")
+end
+
+refreshSpyUI = function()
+    for _, ch in ipairs(SpyScroll:GetChildren()) do
+        if ch:IsA("Frame") or ch:IsA("TextLabel") then ch:Destroy() end
+    end
+
+    if #SpyLogs == 0 then
+        local empty = Instance.new("TextLabel")
+        empty.Size = UDim2.new(1, -6, 0, 48)
+        empty.BackgroundTransparency = 1
+        empty.TextColor3 = C.Sub
+        empty.Font = Enum.Font.Gotham
+        empty.TextSize = 11
+        empty.TextWrapped = true
+        empty.Text = "ยังไม่มีคำสั่งที่ดักได้\nลองเดินไปกดปุ่ม/เริ่มด่าน/สุ่มในเกม คำสั่งจะเด้งขึ้นมาตรงนี้"
+        empty.Parent = SpyScroll
+        return
+    end
+
+    for i = #SpyLogs, 1, -1 do
+        local entry = SpyLogs[i]
+        if State.SpySearch == "" or string.find(string.lower(entry.name .. " " .. entry.preview), State.SpySearch, 1, true) then
+            local trap = isTrapName(entry.name)
+            local isOut = (entry.dir == "OUT")
+
+            local card = Instance.new("Frame")
+            card.Size = UDim2.new(1, -4, 0, isOut and 58 or 36)
+            card.BackgroundColor3 = trap and Color3.fromRGB(52, 22, 28) or C.Card
+            card.Parent = SpyScroll
+            addCorner(card, 7)
+            addStroke(card, trap and C.Red or C.Border, 1)
+
+            local tag = isOut and (entry.method == "InvokeServer" and "[INVOKE]" or "[FIRE]") or "[SV->CL]"
+            local title = Instance.new("TextLabel")
+            title.Size = UDim2.new(1, -12, 0, 16)
+            title.Position = UDim2.new(0, 6, 0, 3)
+            title.BackgroundTransparency = 1
+            title.TextColor3 = trap and Color3.fromRGB(255, 130, 140) or (isOut and C.Text or C.Cyan)
+            title.Font = Enum.Font.GothamBold
+            title.TextSize = 10
+            title.TextXAlignment = Enum.TextXAlignment.Left
+            title.TextTruncate = Enum.TextTruncate.AtEnd
+            title.Text = tag .. " " .. entry.name .. (trap and " ⚠ เสี่ยงแบน" or "")
+            title.Parent = card
+
+            local argsLbl = Instance.new("TextLabel")
+            argsLbl.Size = UDim2.new(1, -12, 0, 14)
+            argsLbl.Position = UDim2.new(0, 6, 0, 18)
+            argsLbl.BackgroundTransparency = 1
+            argsLbl.TextColor3 = C.Sub
+            argsLbl.Font = Enum.Font.Code
+            argsLbl.TextSize = 9
+            argsLbl.TextXAlignment = Enum.TextXAlignment.Left
+            argsLbl.TextTruncate = Enum.TextTruncate.AtEnd
+            argsLbl.Text = "(" .. entry.preview .. ")"
+            argsLbl.Parent = card
+
+            if isOut then
+                local row = Instance.new("Frame")
+                row.Size = UDim2.new(1, -12, 0, 20)
+                row.Position = UDim2.new(0, 6, 0, 34)
+                row.BackgroundTransparency = 1
+                row.Parent = card
+                local rl = Instance.new("UIListLayout", row)
+                rl.FillDirection = Enum.FillDirection.Horizontal
+                rl.Padding = UDim.new(0, 4)
+
+                local bFire = mkSmallBtn(row, "▶ 1x", 0.23, C.Green)
+                local bAdd  = mkSmallBtn(row, "+ คิว", 0.26, C.Blue)
+                local bMute = mkSmallBtn(row, "🚫 ซ่อน", 0.26, C.Dark)
+                local bCopy = mkSmallBtn(row, "📋 โค้ด", 0.25, C.Purple)
+
+                bFire.MouseButton1Click:Connect(function()
+                    task.spawn(function()
+                        local ok, res = executeEntry(entry)
+                        setStatus((ok and "✓ " or "✗ ") .. entry.name .. " => " .. tostring(res), ok and Color3.fromRGB(120,235,165) or C.Red)
+                    end)
+                end)
+
+                bAdd.MouseButton1Click:Connect(function()
+                    addToQueue(entry)
+                end)
+
+                bMute.MouseButton1Click:Connect(function()
+                    MutedNames[entry.name] = true
+                    local kept = {}
+                    for _, item in ipairs(SpyLogs) do
+                        if item.name ~= entry.name then table.insert(kept, item) end
+                    end
+                    SpyLogs = kept
+                    refreshSpyUI()
+                    setStatus("ซ่อน Remote: " .. entry.name)
+                end)
+
+                bCopy.MouseButton1Click:Connect(function()
+                    copyClip(buildSingleCallCode(entry))
+                    setStatus("ก๊อปโค้ด " .. entry.name .. " แล้ว!")
+                end)
+            end
+        end
+    end
+end
+
+-- ================= TAB 2: ยิงรัว / ลูป (MACRO QUEUE) =================
+local LoopMainBtn = Instance.new("TextButton")
+LoopMainBtn.Size = UDim2.new(1, 0, 0, 30)
+LoopMainBtn.BackgroundColor3 = C.Green
+LoopMainBtn.TextColor3 = Color3.new(1, 1, 1)
+LoopMainBtn.Font = Enum.Font.GothamBold
+LoopMainBtn.TextSize = 12
+LoopMainBtn.Text = "▶ เริ่มยิงรัวตามคิว (Auto Loop)"
+LoopMainBtn.Parent = PageLoop
+addCorner(LoopMainBtn, 8)
+
+-- แถวปุ่มควบคุมคิว
+local LoopCtrl = Instance.new("Frame")
+LoopCtrl.Size = UDim2.new(1, 0, 0, 26)
+LoopCtrl.Position = UDim2.new(0, 0, 0, 34)
+LoopCtrl.BackgroundTransparency = 1
+LoopCtrl.Parent = PageLoop
+local lcLayout = Instance.new("UIListLayout", LoopCtrl)
+lcLayout.FillDirection = Enum.FillDirection.Horizontal
+lcLayout.Padding = UDim.new(0, 4)
+
+local RunOnceBtn   = mkSmallBtn(LoopCtrl, "⚡ เทสต์ 1 รอบ", 0.34, C.Purple)
+local ExportBtn    = mkSmallBtn(LoopCtrl, "📋 ก๊อปสคริปต์", 0.36, C.Blue)
+local ClearQBtn    = mkSmallBtn(LoopCtrl, "ล้างคิว", 0.30, C.Red)
+
+-- แถวปรับหน่วงเวลา 2 ช่อง (StepDelay & LoopDelay)
+local DelayRow = Instance.new("Frame")
+DelayRow.Size = UDim2.new(1, 0, 0, 26)
+DelayRow.Position = UDim2.new(0, 0, 0, 64)
+DelayRow.BackgroundTransparency = 1
+DelayRow.Parent = PageLoop
+
+local function makeStepper(parent, xPos, label, getV, setV, step, minV, maxV, fmt)
+    fmt = fmt or "%.2fs"
+    local box = Instance.new("Frame")
+    box.Size = UDim2.new(0.49, 0, 1, 0)
+    box.Position = UDim2.new(xPos, 0, 0, 0)
+    box.BackgroundColor3 = C.Card
+    box.Parent = parent
+    addCorner(box, 6)
+
+    local lbl = Instance.new("TextLabel")
+    lbl.Size = UDim2.new(1, -56, 1, 0)
+    lbl.Position = UDim2.new(0, 6, 0, 0)
+    lbl.BackgroundTransparency = 1
+    lbl.TextColor3 = C.Text
+    lbl.Font = Enum.Font.GothamBold
+    lbl.TextSize = 10
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.Parent = box
+
+    local function sync()
+        lbl.Text = string.format("%s: " .. fmt, label, getV())
+    end
+
+    local m = Instance.new("TextButton")
+    m.Size = UDim2.new(0, 24, 0, 20); m.Position = UDim2.new(1, -52, 0.5, -10)
+    m.BackgroundColor3 = C.Dark; m.Text = "-"; m.TextColor3 = C.Text; m.Font = Enum.Font.GothamBold; m.TextSize = 13
+    m.Parent = box; addCorner(m, 5)
+
+    local p = Instance.new("TextButton")
+    p.Size = UDim2.new(0, 24, 0, 20); p.Position = UDim2.new(1, -26, 0.5, -10)
+    p.BackgroundColor3 = C.Dark; p.Text = "+"; p.TextColor3 = C.Text; p.Font = Enum.Font.GothamBold; p.TextSize = 13
+    p.Parent = box; addCorner(p, 5)
+
+    m.MouseButton1Click:Connect(function() setV(math.clamp(math.floor((getV() - step) * 100 + 0.5) / 100, minV, maxV)); sync() end)
+    p.MouseButton1Click:Connect(function() setV(math.clamp(math.floor((getV() + step) * 100 + 0.5) / 100, minV, maxV)); sync() end)
+    sync()
+    return sync
+end
+
+makeStepper(DelayRow, 0,    "ขั้น", function() return State.StepDelay end, function(v) State.StepDelay = v end, 0.05, 0, 5)
+makeStepper(DelayRow, 0.51, "รอบ", function() return State.LoopDelay end, function(v) State.LoopDelay = v end, 0.05, 0.05, 10)
+
+-- แถวเลือกชนิดเงื่อนไข + ชื่อเป้าหมาย (ใช้กับปุ่ม ⏳ ในแถวคิว)
+local CondRow = Instance.new("Frame")
+CondRow.Size = UDim2.new(1, 0, 0, 24)
+CondRow.Position = UDim2.new(0, 0, 0, 94)
+CondRow.BackgroundTransparency = 1
+CondRow.Parent = PageLoop
+
+local PickIdx = 1
+
+local CondKindBtn = Instance.new("TextButton")
+CondKindBtn.Size = UDim2.new(0.42, -2, 1, 0)
+CondKindBtn.BackgroundColor3 = C.Orange
+CondKindBtn.TextColor3 = Color3.new(1, 1, 1)
+CondKindBtn.Font = Enum.Font.GothamBold
+CondKindBtn.TextSize = 10
+CondKindBtn.TextTruncate = Enum.TextTruncate.AtEnd
+CondKindBtn.Parent = CondRow
+addCorner(CondKindBtn, 6)
+
+local CondTargetBox = Instance.new("TextBox")
+CondTargetBox.Size = UDim2.new(0.58, -2, 1, 0)
+CondTargetBox.Position = UDim2.new(0.42, 2, 0, 0)
+CondTargetBox.BackgroundColor3 = C.Dark
+CondTargetBox.TextColor3 = C.Text
+CondTargetBox.PlaceholderColor3 = C.Sub
+CondTargetBox.PlaceholderText = ""
+CondTargetBox.Text = ""
+CondTargetBox.Font = Enum.Font.Gotham
+CondTargetBox.TextSize = 10
+CondTargetBox.ClearTextOnFocus = false
+CondTargetBox.TextXAlignment = Enum.TextXAlignment.Left
+CondTargetBox.TextTruncate = Enum.TextTruncate.AtEnd
+CondTargetBox.Parent = CondRow
+addCorner(CondTargetBox, 6)
+addStroke(CondTargetBox, C.Border, 1)
+
+local function syncPicker()
+    local k = PickKinds[PickIdx]
+    CondKindBtn.Text = "⏳ " .. CondLabels[k]
+    CondTargetBox.PlaceholderText = CondHints[k]
+end
+
+CondKindBtn.MouseButton1Click:Connect(function()
+    PickIdx = (PickIdx % #PickKinds) + 1
+    syncPicker()
+end)
+syncPicker()
+
+local QueueScroll = Instance.new("ScrollingFrame")
+QueueScroll.Size = UDim2.new(1, 0, 1, -122)
+QueueScroll.Position = UDim2.new(0, 0, 0, 122)
+QueueScroll.BackgroundTransparency = 1
+QueueScroll.BorderSizePixel = 0
+QueueScroll.ScrollBarThickness = 3
+QueueScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+QueueScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+QueueScroll.Parent = PageLoop
+
+local qLayout = Instance.new("UIListLayout", QueueScroll)
+qLayout.Padding = UDim.new(0, 4)
+qLayout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+
+refreshQueueUI = function()
+    for _, ch in ipairs(QueueScroll:GetChildren()) do
+        if ch:IsA("Frame") or ch:IsA("TextLabel") then ch:Destroy() end
+    end
+    BtnLoop.Text = (#MacroQueue > 0) and ("ยิงรัว (" .. #MacroQueue .. ")") or "ยิงรัว/ลูป"
+
+    if #MacroQueue == 0 then
+        local empty = Instance.new("TextLabel")
+        empty.Size = UDim2.new(1, -6, 0, 52)
+        empty.BackgroundTransparency = 1
+        empty.TextColor3 = C.Sub
+        empty.Font = Enum.Font.Gotham
+        empty.TextSize = 11
+        empty.TextWrapped = true
+        empty.Text = "คิวยังว่างอยู่\nไปที่แท็บ ดักคำสั่ง แล้วกด + คิว หรือเปิด อัดคิว"
+        empty.Parent = QueueScroll
+        return
+    end
+
+    for idx, item in ipairs(MacroQueue) do
+        local row = Instance.new("Frame")
+        row.Size = UDim2.new(1, -4, 0, 38)
+        row.BackgroundColor3 = C.Card
+        row.Parent = QueueScroll
+        addCorner(row, 7)
+
+        local lbl = Instance.new("TextLabel")
+        lbl.Size = UDim2.new(1, -96, 0, 16)
+        lbl.Position = UDim2.new(0, 8, 0, 3)
+        lbl.BackgroundTransparency = 1
+        lbl.TextColor3 = C.Text
+        lbl.Font = Enum.Font.GothamBold
+        lbl.TextSize = 10
+        lbl.TextXAlignment = Enum.TextXAlignment.Left
+        lbl.TextTruncate = Enum.TextTruncate.AtEnd
+        lbl.Text = string.format("#%d  %s (%s)", idx, item.name, item.method == "InvokeServer" and "RF" or "RE")
+        lbl.Parent = row
+
+        local sub = Instance.new("TextLabel")
+        sub.Size = UDim2.new(1, -96, 0, 14)
+        sub.Position = UDim2.new(0, 8, 0, 20)
+        sub.BackgroundTransparency = 1
+        sub.TextColor3 = item.cond and C.Orange or C.Sub
+        sub.Font = item.cond and Enum.Font.GothamBold or Enum.Font.Code
+        sub.TextSize = 9
+        sub.TextXAlignment = Enum.TextXAlignment.Left
+        sub.TextTruncate = Enum.TextTruncate.AtEnd
+        if item.cond then
+            sub.Text = "⏳ " .. describeCond(item.cond)
+        else
+            sub.Text = "(" .. item.preview .. ")"
+        end
+        sub.Parent = row
+
+        local bCond = Instance.new("TextButton")
+        bCond.Size = UDim2.new(0, 26, 0, 24); bCond.Position = UDim2.new(1, -87, 0.5, -12)
+        bCond.BackgroundColor3 = item.cond and C.Orange or C.Dark; bCond.Text = "⏳"; bCond.TextColor3 = Color3.new(1,1,1)
+        bCond.Font = Enum.Font.GothamBold; bCond.TextSize = 11; bCond.Parent = row; addCorner(bCond, 5)
+
+        local bTest = Instance.new("TextButton")
+        bTest.Size = UDim2.new(0, 26, 0, 24); bTest.Position = UDim2.new(1, -58, 0.5, -12)
+        bTest.BackgroundColor3 = C.Green; bTest.Text = "▶"; bTest.TextColor3 = Color3.new(1,1,1)
+        bTest.Font = Enum.Font.GothamBold; bTest.TextSize = 11; bTest.Parent = row; addCorner(bTest, 5)
+
+        local bDel = Instance.new("TextButton")
+        bDel.Size = UDim2.new(0, 26, 0, 24); bDel.Position = UDim2.new(1, -29, 0.5, -12)
+        bDel.BackgroundColor3 = C.Red; bDel.Text = "✕"; bDel.TextColor3 = Color3.new(1,1,1)
+        bDel.Font = Enum.Font.GothamBold; bDel.TextSize = 11; bDel.Parent = row; addCorner(bDel, 5)
+
+        -- ⏳ : ยังไม่มีเงื่อนไข -> ใส่ชนิดที่เลือกไว้ด้านบน / มีอยู่แล้ว -> ลบออก
+        bCond.MouseButton1Click:Connect(function()
+            if item.cond then
+                item.cond = nil
+                setStatus("ลบเงื่อนไขของ #" .. idx .. " แล้ว (ใช้หน่วงเวลาปกติ)")
+            else
+                local kind = PickKinds[PickIdx]
+                local target = trim(CondTargetBox.Text)
+                if CondNeedsTarget[kind] and target == "" then
+                    setStatus("พิมพ์ในช่องก่อน: " .. CondHints[kind], C.Orange)
+                    return
+                end
+                if kind == "wait" and not (tonumber(target) and tonumber(target) > 0) then
+                    setStatus("ใส่จำนวนวินาทีเป็นตัวเลข เช่น 30", C.Orange)
+                    return
+                end
+                item.cond = { kind = kind, target = target }
+                setStatus("#" .. idx .. " ⏳ " .. describeCond(item.cond) .. " (นานสุด " .. State.CondTimeout .. "s)", C.Orange)
+            end
+            refreshQueueUI()
+        end)
+
+        bTest.MouseButton1Click:Connect(function()
+            task.spawn(function()
+                local ok, res = executeEntry(item)
+                setStatus((ok and "✓ " or "✗ ") .. item.name .. " => " .. tostring(res))
+            end)
+        end)
+
+        bDel.MouseButton1Click:Connect(function()
+            table.remove(MacroQueue, idx)
+            refreshQueueUI()
+        end)
+    end
+end
+
+-- ===== ควบคุมลูป =====
+local function setLoopButton(on)
+    LoopMainBtn.BackgroundColor3 = on and C.Red or C.Green
+    LoopMainBtn.Text = on and "■ หยุดยิงรัวตามคิว" or "▶ เริ่มยิงรัวตามคิว (Auto Loop)"
+end
+
+local function stopLoop(msg, col)
+    State.AutoLoop = false
+    Session.run += 1
+    setLoopButton(false)
+    Core.closeWatchers()
+    setStatus(msg or ("หยุดยิงรัวแล้ว (รวม " .. State.CycleCount .. " รอบ)"), col)
+    updateHud()
+end
+
+-- ตรวจผลหลังจบแต่ละรอบ: leaderstats เพิ่มไหม คืนข้อความถ้าควรหยุด
+local function trackCycle()
+    local cur = readStats()
+    if not cur then return nil end
+    local gain = 0
+    for k, v in pairs(cur) do
+        local prev = Session.last[k]
+        if prev and v > prev then gain += v - prev end
+    end
+    Session.last = cur
+    if gain > 0 then
+        Session.noGain = 0
+    else
+        Session.noGain += 1
+    end
+    if State.StopIfNoGain and Session.noGain >= State.NoGainLimit then
+        return string.format("หยุดเอง: leaderstats ไม่เพิ่มติดกัน %d รอบ (เซิร์ฟเวอร์น่าจะไม่รับลูปนี้)", State.NoGainLimit)
+    end
+    return nil
+end
+
+local function startLoop()
+    if #MacroQueue == 0 then
+        setStatus("กรุณาเพิ่มคำสั่งเข้าคิวก่อนเริ่มยิงรัว!", C.Orange)
+        return
+    end
+    if not CoreOk then
+        for _, it in ipairs(MacroQueue) do
+            if it.cond then
+                setStatus("executor ไม่รองรับ loadstring: ลูปจะข้ามเงื่อนไข ⏳", C.Orange)
+                break
+            end
+        end
+    end
+    State.AutoLoop = true
+    State.CycleCount = 0
+    State.StartClock = os.clock()
+    Session.run += 1
+    local myRun = Session.run
+    Session.noGain = 0
+    Session.counter = { fails = 0 }
+    Session.base = readStats() or {}
+    Session.last = Session.base
+    setLoopButton(true)
+    Hud.Visible = State.ShowHud
+    updateHud()
+
+    local function alive()
+        return State.AutoLoop and Session.run == myRun
+    end
+
+    -- อัปเดต HUD ทุก 1 วินาที ระหว่างลูปทำงาน
+    task.spawn(function()
+        while alive() do
+            task.wait(1)
+            if alive() then updateHud() end
+        end
+    end)
+
+    task.spawn(function()
+        local reason, col = nil, nil
+        while alive() do
+            if #MacroQueue == 0 then
+                reason, col = "คิวว่าง หยุดยิงรัวแล้ว", C.Orange
+                break
+            end
+
+            local ok, why = runCycle(alive, Session.counter)
+            if not alive() then break end
+            if not ok then
+                reason = string.format("หยุดเอง: %s (พลาดติดกัน %d ครั้ง)", tostring(why), State.MaxFails)
+                col = C.Red
+                break
+            end
+
+            State.CycleCount += 1
+            local stopMsg = trackCycle()
+            updateHud()
+            if stopMsg then
+                reason, col = stopMsg, C.Orange
+                break
+            end
+            if State.MaxCycles > 0 and State.CycleCount >= State.MaxCycles then
+                reason = string.format("ครบ %d รอบตามที่ตั้งไว้แล้ว", State.CycleCount)
+                break
+            end
+
+            local mins = math.max((os.clock() - State.StartClock) / 60, 0.05)
+            local rpm = math.floor(State.CycleCount / mins)
+            setStatus(string.format("ยิงรัวอยู่ | ครบ %d รอบ (%d รอบ/นาที)", State.CycleCount, rpm))
+            jwait(math.max(State.LoopDelay, 0.05))
+        end
+
+        if State.AutoLoop and Session.run == myRun then
+            stopLoop(reason, col)
+        end
+    end)
+end
+
+RunOnceBtn.MouseButton1Click:Connect(function()
+    if #MacroQueue == 0 then
+        setStatus("ยังไม่มีคำสั่งในคิว!", C.Orange)
+        return
+    end
+    if State.AutoLoop then
+        setStatus("หยุดลูปก่อน ค่อยเทสต์ 1 รอบ", C.Orange)
+        return
+    end
+    if Session.testing then
+        setStatus("กำลังเทสต์อยู่ รอให้จบก่อน", C.Orange)
+        return
+    end
+    Session.testing = true
+    task.spawn(function()
+        setStatus("กำลังยิงเทสต์ 1 รอบ (" .. #MacroQueue .. " คำสั่ง)...")
+        local counter = { fails = 0 }
+        local ok, why = runCycle(function() return true end, counter)
+        Core.closeWatchers()
+        Session.testing = false
+        if not ok then
+            setStatus("เทสต์หยุด: " .. tostring(why), C.Red)
+        elseif counter.last then
+            setStatus("เทสต์จบ แต่มีขั้นที่พลาด: " .. tostring(counter.last), C.Orange)
+        else
+            setStatus("เทสต์จบ 1 รอบแล้ว!")
+        end
+    end)
+end)
+
+ExportBtn.MouseButton1Click:Connect(function()
+    if #MacroQueue == 0 then
+        setStatus("คิวว่าง ไม่มีสคริปต์ให้ก๊อป", C.Orange)
+        return
+    end
+    copyClip(buildQueueExportCode())
+    setStatus("ก๊อปเป็นสคริปต์เดี่ยวแล้ว! เอาไปวางรันได้เลย")
+end)
+
+ClearQBtn.MouseButton1Click:Connect(function()
+    if State.AutoLoop then stopLoop("ล้างคิวและหยุดลูปแล้ว") end
+    MacroQueue = {}
+    refreshQueueUI()
+    setStatus("ล้างคิวทั้งหมดแล้ว")
+end)
+
+LoopMainBtn.MouseButton1Click:Connect(function()
+    if State.AutoLoop then
+        stopLoop()
+    else
+        startLoop()
+    end
+end)
+
+-- ================= TAB 3: สแกนแมพ (REMOTE SCANNER) =================
+local ScanTop = Instance.new("Frame")
+ScanTop.Size = UDim2.new(1, 0, 0, 28)
+ScanTop.BackgroundTransparency = 1
+ScanTop.Parent = PageScan
+
+local ScanSearchBox = Instance.new("TextBox")
+ScanSearchBox.Size = UDim2.new(0.66, -4, 1, 0)
+ScanSearchBox.BackgroundColor3 = C.Dark
+ScanSearchBox.TextColor3 = C.Text
+ScanSearchBox.PlaceholderColor3 = C.Sub
+ScanSearchBox.PlaceholderText = "🔍 ค้นหาชื่อ Remote ในแมพ..."
+ScanSearchBox.Text = ""
+ScanSearchBox.Font = Enum.Font.Gotham
+ScanSearchBox.TextSize = 11
+ScanSearchBox.ClearTextOnFocus = false
+ScanSearchBox.TextXAlignment = Enum.TextXAlignment.Left
+ScanSearchBox.Parent = ScanTop
+addCorner(ScanSearchBox, 6)
+addStroke(ScanSearchBox, C.Border, 1)
+
+local RescanBtn = Instance.new("TextButton")
+RescanBtn.Size = UDim2.new(0.34, 0, 1, 0)
+RescanBtn.Position = UDim2.new(0.66, 0, 0, 0)
+RescanBtn.BackgroundColor3 = C.Blue
+RescanBtn.TextColor3 = Color3.new(1, 1, 1)
+RescanBtn.Font = Enum.Font.GothamBold
+RescanBtn.TextSize = 10
+RescanBtn.Text = "↻ สแกนแมพ"
+RescanBtn.Parent = ScanTop
+addCorner(RescanBtn, 6)
+
+local ScanScroll = Instance.new("ScrollingFrame")
+ScanScroll.Size = UDim2.new(1, 0, 1, -34)
+ScanScroll.Position = UDim2.new(0, 0, 0, 34)
+ScanScroll.BackgroundTransparency = 1
+ScanScroll.BorderSizePixel = 0
+ScanScroll.ScrollBarThickness = 3
+ScanScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+ScanScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+ScanScroll.Parent = PageScan
+
+local scanListLayout = Instance.new("UIListLayout", ScanScroll)
+scanListLayout.Padding = UDim.new(0, 4)
+scanListLayout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+
+local ScannedRemotes = {}
+local function runRemoteScan()
+    ScannedRemotes = {}
+    local containers = { ReplicatedStorage, workspace }
+    for _, root in ipairs(containers) do
+        for _, obj in ipairs(root:GetDescendants()) do
+            if obj:IsA("RemoteEvent") or obj:IsA("RemoteFunction") or obj:IsA("UnreliableRemoteEvent") then
+                table.insert(ScannedRemotes, obj)
+            end
+        end
+    end
+    table.sort(ScannedRemotes, function(a, b) return a.Name < b.Name end)
+    setStatus("สแกนเจอ Remote ทั้งหมด " .. #ScannedRemotes .. " ตัวในแมพนี้")
+end
+
+refreshScanUI = function()
+    for _, ch in ipairs(ScanScroll:GetChildren()) do
+        if ch:IsA("Frame") or ch:IsA("TextLabel") then ch:Destroy() end
+    end
+
+    local shown = 0
+    for _, rem in ipairs(ScannedRemotes) do
+        if rem.Parent then
+            local q = State.ScanSearch
+            if q == "" or string.find(string.lower(rem.Name .. " " .. rem.Parent.Name), q, 1, true) then
+                shown += 1
+                if shown > 80 then break end
+                local trap = isTrapName(rem.Name)
+                local method = rem:IsA("RemoteFunction") and "InvokeServer" or "FireServer"
+                local shortType = rem:IsA("RemoteFunction") and "RF" or "RE"
+
+                local row = Instance.new("Frame")
+                row.Size = UDim2.new(1, -4, 0, 38)
+                row.BackgroundColor3 = trap and Color3.fromRGB(52, 22, 28) or C.Card
+                row.Parent = ScanScroll
+                addCorner(row, 6)
+
+                local lbl = Instance.new("TextLabel")
+                lbl.Size = UDim2.new(1, -112, 0, 16)
+                lbl.Position = UDim2.new(0, 7, 0, 3)
+                lbl.BackgroundTransparency = 1
+                lbl.TextColor3 = trap and Color3.fromRGB(255, 130, 140) or C.Text
+                lbl.Font = Enum.Font.GothamBold
+                lbl.TextSize = 10
+                lbl.TextXAlignment = Enum.TextXAlignment.Left
+                lbl.TextTruncate = Enum.TextTruncate.AtEnd
+                lbl.Text = "[" .. shortType .. "] " .. rem.Name .. (trap and " ⚠" or "")
+                lbl.Parent = row
+
+                local pLbl = Instance.new("TextLabel")
+                pLbl.Size = UDim2.new(1, -112, 0, 14)
+                pLbl.Position = UDim2.new(0, 7, 0, 20)
+                pLbl.BackgroundTransparency = 1
+                pLbl.TextColor3 = C.Sub
+                pLbl.Font = Enum.Font.Code
+                pLbl.TextSize = 9
+                pLbl.TextXAlignment = Enum.TextXAlignment.Left
+                pLbl.TextTruncate = Enum.TextTruncate.AtEnd
+                pLbl.Text = rem.Parent.Name
+                pLbl.Parent = row
+
+                local bFire = Instance.new("TextButton")
+                bFire.Size = UDim2.new(0, 32, 0, 24); bFire.Position = UDim2.new(1, -106, 0.5, -12)
+                bFire.BackgroundColor3 = C.Green; bFire.Text = "▶"; bFire.TextColor3 = Color3.new(1,1,1)
+                bFire.Font = Enum.Font.GothamBold; bFire.TextSize = 11; bFire.Parent = row; addCorner(bFire, 5)
+
+                local bAdd = Instance.new("TextButton")
+                bAdd.Size = UDim2.new(0, 32, 0, 24); bAdd.Position = UDim2.new(1, -71, 0.5, -12)
+                bAdd.BackgroundColor3 = C.Blue; bAdd.Text = "+คิว"; bAdd.TextColor3 = Color3.new(1,1,1)
+                bAdd.Font = Enum.Font.GothamBold; bAdd.TextSize = 9; bAdd.Parent = row; addCorner(bAdd, 5)
+
+                local bPath = Instance.new("TextButton")
+                bPath.Size = UDim2.new(0, 32, 0, 24); bPath.Position = UDim2.new(1, -36, 0.5, -12)
+                bPath.BackgroundColor3 = C.Purple; bPath.Text = "📋"; bPath.TextColor3 = Color3.new(1,1,1)
+                bPath.Font = Enum.Font.GothamBold; bPath.TextSize = 11; bPath.Parent = row; addCorner(bPath, 5)
+
+                local tempEntry = { remote = rem, name = rem.Name, method = method, packed = { n = 0 }, preview = "" }
+
+                bFire.MouseButton1Click:Connect(function()
+                    task.spawn(function()
+                        local ok, res = executeEntry(tempEntry)
+                        setStatus((ok and "✓ " or "✗ ") .. rem.Name .. " => " .. tostring(res), ok and Color3.fromRGB(120,235,165) or C.Red)
+                    end)
+                end)
+
+                bAdd.MouseButton1Click:Connect(function()
+                    addToQueue(tempEntry)
+                end)
+
+                bPath.MouseButton1Click:Connect(function()
+                    copyClip(getLuaPath(rem))
+                    setStatus("ก๊อปพาธ " .. rem.Name .. " แล้ว!")
+                end)
+            end
+        end
+    end
+end
+
+RescanBtn.MouseButton1Click:Connect(function()
+    runRemoteScan()
+    refreshScanUI()
+end)
+
+ScanSearchBox:GetPropertyChangedSignal("Text"):Connect(function()
+    State.ScanSearch = string.lower(ScanSearchBox.Text)
+    refreshScanUI()
+end)
+
+-- ================= TAB 4: ตั้งค่า (CONFIG) =================
+local CfgScroll = Instance.new("ScrollingFrame")
+CfgScroll.Size = UDim2.new(1, 0, 1, 0)
+CfgScroll.BackgroundTransparency = 1
+CfgScroll.BorderSizePixel = 0
+CfgScroll.ScrollBarThickness = 3
+CfgScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+CfgScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+CfgScroll.Parent = PageCfg
+
+local cfgLayout = Instance.new("UIListLayout", CfgScroll)
+cfgLayout.Padding = UDim.new(0, 6)
+cfgLayout.SortOrder = Enum.SortOrder.LayoutOrder
+cfgLayout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+
+local cfgOrder = 0
+local function nextOrder()
+    cfgOrder += 1
+    return cfgOrder
+end
+
+local function addCfgToggle(text, def, cb)
+    local b = Instance.new("TextButton")
+    b.Size = UDim2.new(1, -4, 0, 32)
+    b.BackgroundColor3 = def and C.Green or C.Card
+    b.TextColor3 = C.Text
+    b.Font = Enum.Font.GothamBold
+    b.TextSize = 11
+    b.Text = text .. (def and " : ON" or " : OFF")
+    b.LayoutOrder = nextOrder()
+    b.Parent = CfgScroll
+    addCorner(b, 7)
+    local st = def
+    b.MouseButton1Click:Connect(function()
+        st = not st
+        b.BackgroundColor3 = st and C.Green or C.Card
+        b.Text = text .. (st and " : ON" or " : OFF")
+        cb(st)
+    end)
+    return b
+end
+
+local function addCfgStepperRow(a, b)
+    local row = Instance.new("Frame")
+    row.Size = UDim2.new(1, -4, 0, 28)
+    row.BackgroundTransparency = 1
+    row.LayoutOrder = nextOrder()
+    row.Parent = CfgScroll
+    makeStepper(row, 0,    a.label, a.get, a.set, a.step, a.min, a.max, a.fmt)
+    makeStepper(row, 0.51, b.label, b.get, b.set, b.step, b.min, b.max, b.fmt)
+end
+
+local function toggleIncomingListeners(enable)
+    for _, c in ipairs(IncomingConns) do pcall(function() c:Disconnect() end) end
+    IncomingConns = {}
+    if not enable then return end
+
+    for _, obj in ipairs(ReplicatedStorage:GetDescendants()) do
+        if obj:IsA("RemoteEvent") or obj:IsA("UnreliableRemoteEvent") then
+            local ok, conn = pcall(function()
+                return obj.OnClientEvent:Connect(function(...)
+                    if not State.SpyEnabled or not State.ListenIncoming then return end
+                    if isNoiseName(obj.Name) then return end
+                    local pk = table.pack(...)
+                    table.insert(SpyLogs, {
+                        dir     = "IN",
+                        remote  = obj,
+                        name    = obj.Name,
+                        method  = "OnClientEvent",
+                        packed  = pk,
+                        preview = formatArgsPreview(pk),
+                    })
+                    if #SpyLogs > State.MaxLogs then table.remove(SpyLogs, 1) end
+                    if Pages.Spy.Visible then refreshSpyUI() end
+                end)
+            end)
+            if ok and conn then table.insert(IncomingConns, conn) end
+        end
+    end
+end
+
+addCfgToggle("Safe Mode กันยิง Remote กับดักแบน", State.SafeMode, function(v)
+    State.SafeMode = v
+    setStatus(v and "เปิด Safe Mode แล้ว" or "ปิด Safe Mode (ระวัง Remote หลอก!)", v and nil or C.Orange)
+end)
+
+addCfgToggle("กรอง Remote ขยะ (Ping/Move/FPS)", State.NoiseFilter, function(v)
+    State.NoiseFilter = v
+end)
+
+addCfgToggle("ดักฝั่งเซิร์ฟเวอร์ส่งกลับ (SV -> CL)", State.ListenIncoming, function(v)
+    State.ListenIncoming = v
+    toggleIncomingListeners(v)
+    setStatus(v and "เปิดดักฝั่งเซิร์ฟเวอร์แล้ว" or "ปิดดักฝั่งเซิร์ฟเวอร์แล้ว")
+end)
+
+addCfgToggle("Anti-AFK กันเตะ 20 นาที", State.AntiAFK, function(v)
+    State.AntiAFK = v
+end)
+
+addCfgToggle("Auto-Rejoin เข้าใหม่อัตโนมัติเมื่อหลุด", State.AutoRejoin, function(v)
+    State.AutoRejoin = v
+end)
+
+-- ===== v1.2 =====
+addCfgToggle("Jitter สุ่มหน่วงเวลา +-30%", State.Jitter, function(v)
+    State.Jitter = v
+end)
+
+addCfgToggle("หยุดเองถ้า leaderstats ไม่เพิ่ม", State.StopIfNoGain, function(v)
+    State.StopIfNoGain = v
+end)
+
+addCfgToggle("แสดง HUD วัด leaderstats", State.ShowHud, function(v)
+    State.ShowHud = v
+    Hud.Visible = v and Session.run > 0
+end)
+
+addCfgStepperRow(
+    { label = "รอบสูงสุด", get = function() return State.MaxCycles end, set = function(v) State.MaxCycles = v end, step = 5, min = 0, max = 9999, fmt = "%.0f" },
+    { label = "พลาดติด",   get = function() return State.MaxFails end,  set = function(v) State.MaxFails = v end,  step = 1, min = 1, max = 30,   fmt = "%.0f" }
+)
+
+addCfgStepperRow(
+    { label = "ไม่เพิ่ม",   get = function() return State.NoGainLimit end, set = function(v) State.NoGainLimit = v end, step = 1, min = 1, max = 50,  fmt = "%.0f" },
+    { label = "รอเงื่อนไข", get = function() return State.CondTimeout end, set = function(v) State.CondTimeout = v end, step = 1, min = 1, max = 120, fmt = "%.0fs" }
+)
+
+local StatsBox = Instance.new("TextBox")
+StatsBox.Size = UDim2.new(1, -4, 0, 28)
+StatsBox.BackgroundColor3 = C.Dark
+StatsBox.TextColor3 = C.Text
+StatsBox.PlaceholderColor3 = C.Sub
+StatsBox.PlaceholderText = "📊 ชื่อ stat/GUI ที่ใช้วัด คั่นด้วย , เช่น Cash, Gems"
+StatsBox.Text = State.CustomStats
+StatsBox.Font = Enum.Font.Gotham
+StatsBox.TextSize = 10
+StatsBox.ClearTextOnFocus = false
+StatsBox.TextXAlignment = Enum.TextXAlignment.Left
+StatsBox.TextTruncate = Enum.TextTruncate.AtEnd
+StatsBox.LayoutOrder = nextOrder()
+StatsBox.Parent = CfgScroll
+addCorner(StatsBox, 6)
+addStroke(StatsBox, C.Border, 1)
+StatsBox:GetPropertyChangedSignal("Text"):Connect(function()
+    State.CustomStats = trim(StatsBox.Text)
+end)
+
+local CfgNote = Instance.new("TextLabel")
+CfgNote.Size = UDim2.new(1, -4, 0, 56)
+CfgNote.BackgroundTransparency = 1
+CfgNote.TextColor3 = C.Sub
+CfgNote.Font = Enum.Font.Gotham
+CfgNote.TextSize = 9
+CfgNote.TextWrapped = true
+CfgNote.TextXAlignment = Enum.TextXAlignment.Left
+CfgNote.TextYAlignment = Enum.TextYAlignment.Top
+CfgNote.Text = "รอบสูงสุด 0 = ไม่จำกัด | พลาดติด = หยุดเองเมื่อยิงพลาด/หมดเวลาติดกัน N ครั้ง | ไม่เพิ่ม = หยุดเมื่อ stat ไม่เพิ่ม N รอบติด | รอเงื่อนไข = เวลารอสูงสุดต่อคำสั่ง | ช่อง 📊 ใช้วัดเงินที่โชว์เป็นข้อความบนจอหรือ Value ที่ไม่ได้อยู่ใน leaderstats"
+CfgNote.LayoutOrder = nextOrder()
+CfgNote.Parent = CfgScroll
+
+local UnmuteBtn = Instance.new("TextButton")
+UnmuteBtn.Size = UDim2.new(1, -4, 0, 30)
+UnmuteBtn.BackgroundColor3 = C.Blue
+UnmuteBtn.TextColor3 = Color3.new(1, 1, 1)
+UnmuteBtn.Font = Enum.Font.GothamBold
+UnmuteBtn.TextSize = 11
+UnmuteBtn.Text = "รีเซ็ตรายการ Remote ที่กดซ่อนไว้"
+UnmuteBtn.LayoutOrder = nextOrder()
+UnmuteBtn.Parent = CfgScroll
+addCorner(UnmuteBtn, 7)
+UnmuteBtn.MouseButton1Click:Connect(function()
+    MutedNames = {}
+    setStatus("ล้างรายการที่ซ่อนทั้งหมดแล้ว")
+end)
+
+local UnloadBtn = Instance.new("TextButton")
+UnloadBtn.Size = UDim2.new(1, -4, 0, 32)
+UnloadBtn.BackgroundColor3 = C.Red
+UnloadBtn.TextColor3 = Color3.new(1, 1, 1)
+UnloadBtn.Font = Enum.Font.GothamBold
+UnloadBtn.TextSize = 11
+UnloadBtn.Text = "ปิดสคริปต์และถอด Hook ทั้งหมด (Unload)"
+UnloadBtn.LayoutOrder = nextOrder()
+UnloadBtn.Parent = CfgScroll
+addCorner(UnloadBtn, 7)
+
+-- ================= SAFE __NAMECALL HOOK (NO BUTTON FREEZE) =================
+local oldNamecall = nil
+local hookReady = false
+
+if hookmetamethod and newcclosure and getnamecallmethod and checkcaller then
+    local ok = pcall(function()
+        oldNamecall = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
+            if not checkcaller() and State.SpyEnabled then
+                local m = getnamecallmethod()
+                if m == "FireServer" or m == "InvokeServer" then
+                    if typeof(self) == "Instance" and (
+                        self:IsA("RemoteEvent") or
+                        self:IsA("RemoteFunction") or
+                        self:IsA("UnreliableRemoteEvent")
+                    ) then
+                        local rName = self.Name
+                        if not isNoiseName(rName) then
+                            local pk = table.pack(...)
+                            task.defer(function()
+                                local entry = {
+                                    dir     = "OUT",
+                                    remote  = self,
+                                    name    = rName,
+                                    method  = m,
+                                    packed  = pk,
+                                    preview = formatArgsPreview(pk),
+                                }
+                                table.insert(SpyLogs, entry)
+                                if #SpyLogs > State.MaxLogs then
+                                    table.remove(SpyLogs, 1)
+                                end
+                                if State.RecordMode then
+                                    addToQueue(entry)
+                                end
+                                if Pages.Spy.Visible then
+                                    refreshSpyUI()
+                                end
+                            end)
+                        end
+                    end
+                end
+            end
+            return oldNamecall(self, ...)
+        end))
+    end)
+    hookReady = ok and (oldNamecall ~= nil)
+end
+
+-- ฟังก์ชันถอดทุกอย่างอย่างสะอาด
+local function fullCleanup()
+    State.AutoLoop = false
+    Session.run += 1
+    pcall(Core.closeWatchers)
+    State.SpyEnabled = false
+    if hookReady and oldNamecall and hookmetamethod then
+        pcall(hookmetamethod, game, "__namecall", oldNamecall)
+        oldNamecall = nil
+    end
+    for _, c in ipairs(IncomingConns) do pcall(function() c:Disconnect() end) end
+    for _, c in ipairs(ActiveConns)   do pcall(function() c:Disconnect() end) end
+    IncomingConns = {}
+    ActiveConns = {}
+    if ScreenGui and ScreenGui.Parent then
+        ScreenGui:Destroy()
+    end
+end
+
+_G.__UniRemoteHubCleanup = fullCleanup
+UnloadBtn.MouseButton1Click:Connect(fullCleanup)
+
+-- ================= STARTUP =================
+runRemoteScan()
+refreshSpyUI()
+refreshQueueUI()
+refreshScanUI()
+switchTab("Spy")
+
+if not hookReady then
+    setStatus("Executor ไม่รองรับ Hook (ยังใช้แท็บสแกนแมพและยิงได้ปกติ)", C.Orange)
+end
+if not CoreOk then
+    setStatus("โหลดตัวเงื่อนไขไม่ได้ (" .. tostring(CoreErr) .. ") ลูปยังใช้ได้แต่ไม่มี ⏳", C.Orange)
+end
