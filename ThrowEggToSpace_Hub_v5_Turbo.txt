@@ -1,0 +1,879 @@
+-- Throw Egg To Space Hub v5 Turbo (โยนไข่สู่อวกาศ | PlaceId: 128516664027669)
+-- Single Fastest Formula: Instant Pulse-Unbench -> Throw -> Instant Re-Bench + Walk While Training
+-- Optimized for Delta Mobile (UI-First, Non-Blocking, No Hook Stacking)
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local VirtualUser = game:GetService("VirtualUser")
+
+local LocalPlayer = Players.LocalPlayer
+
+-- ล้างลูปและการเชื่อมต่อเก่าถ้ารันสคริปต์ซ้ำ
+_G.__EggSpace_RunId = (_G.__EggSpace_RunId or 0) + 1
+local MY_RUN_ID = _G.__EggSpace_RunId
+
+-- เคลียร์ callback เก่า
+_G.__EggSpace_SpyCb = nil
+_G.__EggSpace_SpyCbV3 = nil
+_G.__EggSpace_SpyCbV4 = nil
+_G.__EggSpace_ShouldBlockUnbenchV3 = nil
+_G.__EggSpace_ShouldBlockUnbenchV4 = nil
+_G.__EggSpace_ShouldBlockUnbenchV5 = nil
+
+if _G.__EggSpace_Conns then
+    for _, c in ipairs(_G.__EggSpace_Conns) do
+        pcall(function() c:Disconnect() end)
+    end
+end
+_G.__EggSpace_Conns = {}
+
+local function trackConn(conn)
+    if conn then table.insert(_G.__EggSpace_Conns, conn) end
+    return conn
+end
+
+-- ================= REMOTE REFS (ไม่บล็อกหน้า GUI) =================
+local RemotesFolder = nil
+local ActRE         = nil
+local DataRE        = nil
+local NoteRE        = nil
+
+-- ================= STATE (ตั้งค่าเริ่มต้นแบบไวสุด) =================
+local State = {
+    TurboCombo       = false, -- สูตรเดียวไวสุด: ฝึก + โยนพร้อมกัน
+    AutoCollect      = false,
+    WalkWhileBench   = true,  -- ฝึกไปเดินไปได้
+    BlockAutoUnbench = true,  -- กันเกมสั่งออกฝึกเองตอนเดิน
+    AntiAFK          = true,
+
+    -- จังหวะเทอร์โบ (ยิงต่อกันทันทีในเฟรมเดียวเพื่อให้ไวสุดและไม่หลุดฝึก)
+    PulseUnbench     = true,  -- ตัด bench=false แวบเดียวก่อนโยนแล้วดึง bench=true กลับทันที (แก้ตอนฝึกแล้วโยนไม่ออก)
+    SendStart        = true,
+    UseCharCF        = true,
+    ThrowDelay       = 0.10,  -- ความเร็วรอบโยน (ปรับต่ำสุดได้ 0.03s)
+    StartGap         = 0.00,  -- 0.00s = ยิง start -> throw ต่อกันทันที (ไวสุด)
+    ReBenchDelay     = 0.00,  -- 0.00s = ดึง bench=true กลับทันทีหลังโยน
+    CollectDelay     = 0.25,
+
+    ThrowT           = 1.06,
+    ThrowFrame       = 0.037566276257922505,
+    ForceOC          = false,
+    ForceLucky       = false,
+    WalkSpeed        = 16,
+
+    -- สถิติจริง
+    SentThrows       = 0,
+    RealHatches      = 0,
+    BenchTicks       = 0,
+    CollectCount     = 0,
+    LastNote         = "รอข้อมูลจากเซิร์ฟเวอร์",
+    LastData         = "-",
+    LastPowerText    = "-",
+}
+
+local FALLBACK_CF = CFrame.new(3.4, 3.0, -39.3)
+local PrevNumericStats = {}
+
+local CachedControls = nil
+local function getControls()
+    if CachedControls then return CachedControls end
+    pcall(function()
+        local ps = LocalPlayer:FindFirstChildOfClass("PlayerScripts")
+        local pm = ps and ps:FindFirstChild("PlayerModule")
+        if pm then
+            local mod = require(pm)
+            if mod and mod.GetControls then
+                CachedControls = mod:GetControls()
+            end
+        end
+    end)
+    return CachedControls
+end
+
+local function serShort(v, depth)
+    depth = depth or 0
+    local t = typeof(v)
+    if t == "string" then
+        return #v > 55 and (v:sub(1, 55) .. "...") or v
+    elseif t == "number" then
+        if v == math.floor(v) then return tostring(v) end
+        return string.format("%.2f", v)
+    elseif t == "boolean" or t == "nil" then
+        return tostring(v)
+    elseif t == "Instance" then
+        return v.Name
+    elseif t == "table" then
+        if depth >= 1 then return "{...}" end
+        local parts, c = {}, 0
+        for k, val in pairs(v) do
+            c = c + 1
+            if c > 5 then table.insert(parts, "..."); break end
+            table.insert(parts, tostring(k) .. "=" .. serShort(val, depth + 1))
+        end
+        return "{" .. table.concat(parts, ", ") .. "}"
+    end
+    return tostring(v)
+end
+
+local function getThrowCFrame()
+    if State.UseCharCF then
+        local char = LocalPlayer.Character
+        local hrp = char and char:FindFirstChild("HumanoidRootPart")
+        if hrp and hrp:IsA("BasePart") then
+            return hrp.CFrame
+        end
+    end
+    return FALLBACK_CF
+end
+
+-- ปลดล็อกให้เดินได้ฝั่ง Client เท่านั้น (ไม่ส่ง bench=false)
+local lastCtrlEnable = 0
+local function freeMovementClientOnly(forceCtrl)
+    pcall(function()
+        local char = LocalPlayer.Character
+        if not char then return end
+
+        local hrp = char:FindFirstChild("HumanoidRootPart")
+        if hrp and hrp:IsA("BasePart") then
+            if hrp.Anchored then hrp.Anchored = false end
+            for _, obj in ipairs(hrp:GetChildren()) do
+                if obj:IsA("BodyPosition") or obj:IsA("BodyGyro") or obj:IsA("AlignPosition") then
+                    obj:Destroy()
+                elseif obj:IsA("Weld") or obj:IsA("WeldConstraint") then
+                    local p0, p1 = obj.Part0, obj.Part1
+                    local ext0 = p0 and not p0:IsDescendantOf(char)
+                    local ext1 = p1 and not p1:IsDescendantOf(char)
+                    if obj.Name == "SeatWeld" or ext0 or ext1 then
+                        obj:Destroy()
+                    end
+                end
+            end
+        end
+
+        for _, part in ipairs(char:GetChildren()) do
+            if part:IsA("BasePart") and part.Anchored then
+                part.Anchored = false
+            end
+        end
+
+        local hum = char:FindFirstChildOfClass("Humanoid")
+        if hum then
+            if hum.PlatformStand then hum.PlatformStand = false end
+            if hum.Sit then hum.Sit = false end
+            local targetWS = State.WalkSpeed
+            if hum.WalkSpeed < targetWS or (targetWS > 16 and hum.WalkSpeed ~= targetWS) then
+                hum.WalkSpeed = targetWS
+            end
+            if hum.UseJumpPower then
+                if hum.JumpPower < 50 then hum.JumpPower = 50 end
+            else
+                if hum.JumpHeight < 7.2 then hum.JumpHeight = 7.2 end
+            end
+        end
+
+        local now = os.clock()
+        if forceCtrl or (now - lastCtrlEnable >= 0.6) then
+            lastCtrlEnable = now
+            local ctrl = getControls()
+            if ctrl and ctrl.Enable then
+                pcall(function() ctrl:Enable() end)
+            end
+        end
+
+        if forceCtrl then
+            local cam = workspace.CurrentCamera
+            if cam and cam.CameraType == Enum.CameraType.Scriptable and hum then
+                cam.CameraType = Enum.CameraType.Custom
+                cam.CameraSubject = hum
+            end
+        end
+    end)
+end
+
+trackConn(RunService.Heartbeat:Connect(function()
+    if _G.__EggSpace_RunId ~= MY_RUN_ID then return end
+    if State.WalkWhileBench then
+        freeMovementClientOnly(false)
+    end
+end))
+
+-- ================= ANTI-AFK =================
+trackConn(LocalPlayer.Idled:Connect(function()
+    if State.AntiAFK then
+        pcall(function()
+            VirtualUser:CaptureController()
+            VirtualUser:ClickButton2(Vector2.new())
+        end)
+    end
+end))
+
+-- ================= GUI BASE (ขึ้นทันที) =================
+local function safeParentGui(gui)
+    local targets = {}
+    pcall(function()
+        if gethui then
+            local h = gethui()
+            if h then table.insert(targets, h) end
+        end
+    end)
+    pcall(function()
+        local cg = game:GetService("CoreGui")
+        if cg then table.insert(targets, cg) end
+    end)
+    pcall(function()
+        local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui") or LocalPlayer:WaitForChild("PlayerGui", 5)
+        if pg then table.insert(targets, pg) end
+    end)
+
+    for _, parent in ipairs(targets) do
+        pcall(function()
+            local old = parent:FindFirstChild("EggSpaceHub_Delta")
+            if old then old:Destroy() end
+        end)
+    end
+
+    for _, parent in ipairs(targets) do
+        local ok = pcall(function() gui.Parent = parent end)
+        if ok and gui.Parent == parent then return true end
+    end
+    return false
+end
+
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = "EggSpaceHub_Delta"
+ScreenGui.ResetOnSpawn = false
+ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+ScreenGui.DisplayOrder = 9999
+ScreenGui.IgnoreGuiInset = false
+safeParentGui(ScreenGui)
+
+local Colors = {
+    Bg       = Color3.fromRGB(16, 19, 28),
+    Card     = Color3.fromRGB(26, 31, 46),
+    CardDark = Color3.fromRGB(20, 24, 36),
+    Border   = Color3.fromRGB(54, 65, 92),
+    Text     = Color3.fromRGB(240, 244, 255),
+    SubText  = Color3.fromRGB(152, 165, 194),
+    Accent   = Color3.fromRGB(59, 130, 246),
+    Green    = Color3.fromRGB(34, 165, 95),
+    Red      = Color3.fromRGB(215, 65, 75),
+    Purple   = Color3.fromRGB(145, 80, 225),
+    Gold     = Color3.fromRGB(235, 175, 45),
+    Orange   = Color3.fromRGB(230, 120, 35),
+    Teal     = Color3.fromRGB(24, 160, 155),
+}
+
+local function addCorner(p, r)
+    local c = Instance.new("UICorner")
+    c.CornerRadius = UDim.new(0, r or 8)
+    c.Parent = p
+    return c
+end
+
+local function addStroke(p, col, th)
+    local s = Instance.new("UIStroke")
+    s.Color = col or Colors.Border
+    s.Thickness = th or 1
+    s.Parent = p
+    return s
+end
+
+local function makeDraggable(handle, target)
+    local dragging, dragInput, dragStart, startPos
+    handle.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            dragStart = input.Position
+            startPos = target.Position
+            input.Changed:Connect(function()
+                if input.UserInputState == Enum.UserInputState.End then dragging = false end
+            end)
+        end
+    end)
+    handle.InputChanged:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+            dragInput = input
+        end
+    end)
+    trackConn(UserInputService.InputChanged:Connect(function(input)
+        if input == dragInput and dragging then
+            local d = input.Position - dragStart
+            target.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+        end
+    end))
+end
+
+local ToggleBtn = Instance.new("TextButton")
+ToggleBtn.Size = UDim2.new(0, 50, 0, 50)
+ToggleBtn.Position = UDim2.new(0, 14, 0.24, 0)
+ToggleBtn.BackgroundColor3 = Colors.Card
+ToggleBtn.TextColor3 = Colors.Text
+ToggleBtn.Font = Enum.Font.GothamBold
+ToggleBtn.TextSize = 12
+ToggleBtn.Text = "EGG"
+ToggleBtn.Parent = ScreenGui
+addCorner(ToggleBtn, 25)
+addStroke(ToggleBtn, Colors.Orange, 2)
+makeDraggable(ToggleBtn, ToggleBtn)
+
+local Main = Instance.new("Frame")
+Main.Size = UDim2.new(0, 336, 0, 316)
+Main.Position = UDim2.new(0.5, -168, 0.5, -158)
+Main.BackgroundColor3 = Colors.Bg
+Main.BorderSizePixel = 0
+Main.Visible = true
+Main.Parent = ScreenGui
+addCorner(Main, 12)
+addStroke(Main, Colors.Border, 1.5)
+
+local Header = Instance.new("Frame")
+Header.Size = UDim2.new(1, 0, 0, 34)
+Header.BackgroundColor3 = Colors.Card
+Header.BorderSizePixel = 0
+Header.Parent = Main
+addCorner(Header, 12)
+makeDraggable(Header, Main)
+
+local HeaderTitle = Instance.new("TextLabel")
+HeaderTitle.Size = UDim2.new(1, -44, 1, 0)
+HeaderTitle.Position = UDim2.new(0, 12, 0, 0)
+HeaderTitle.BackgroundTransparency = 1
+HeaderTitle.Text = "โยนไข่สู่อวกาศ v5 Turbo (โยน+ฝึกไวสุด)"
+HeaderTitle.TextColor3 = Colors.Text
+HeaderTitle.Font = Enum.Font.GothamBold
+HeaderTitle.TextSize = 12
+HeaderTitle.TextXAlignment = Enum.TextXAlignment.Left
+HeaderTitle.Parent = Header
+
+local CloseBtn = Instance.new("TextButton")
+CloseBtn.Size = UDim2.new(0, 28, 0, 28)
+CloseBtn.Position = UDim2.new(1, -32, 0, 3)
+CloseBtn.BackgroundTransparency = 1
+CloseBtn.Text = "X"
+CloseBtn.TextColor3 = Colors.SubText
+CloseBtn.Font = Enum.Font.GothamBold
+CloseBtn.TextSize = 14
+CloseBtn.Parent = Header
+
+ToggleBtn.MouseButton1Click:Connect(function() Main.Visible = not Main.Visible end)
+CloseBtn.MouseButton1Click:Connect(function() Main.Visible = false end)
+
+local StatusBar = Instance.new("TextLabel")
+StatusBar.Size = UDim2.new(1, -16, 0, 22)
+StatusBar.Position = UDim2.new(0, 8, 0, 38)
+StatusBar.BackgroundColor3 = Colors.CardDark
+StatusBar.TextColor3 = Color3.fromRGB(120, 235, 165)
+StatusBar.Font = Enum.Font.GothamBold
+StatusBar.TextSize = 10
+StatusBar.TextXAlignment = Enum.TextXAlignment.Left
+StatusBar.TextTruncate = Enum.TextTruncate.AtEnd
+StatusBar.Text = " กำลังเชื่อม Remotes..."
+StatusBar.Parent = Main
+addCorner(StatusBar, 6)
+
+-- แถบ 2 แท็บเรียบง่าย: ฟาร์ม / ตั้งค่าไวสุด
+local TabBar = Instance.new("Frame")
+TabBar.Size = UDim2.new(1, -16, 0, 28)
+TabBar.Position = UDim2.new(0, 8, 0, 64)
+TabBar.BackgroundColor3 = Colors.CardDark
+TabBar.Parent = Main
+addCorner(TabBar, 8)
+
+local TabLayout = Instance.new("UIListLayout", TabBar)
+TabLayout.FillDirection = Enum.FillDirection.Horizontal
+TabLayout.Padding = UDim.new(0, 6)
+TabLayout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+TabLayout.VerticalAlignment = Enum.VerticalAlignment.Center
+
+local Body = Instance.new("Frame")
+Body.Size = UDim2.new(1, -16, 1, -102)
+Body.Position = UDim2.new(0, 8, 0, 96)
+Body.BackgroundTransparency = 1
+Body.Parent = Main
+
+local Pages, TabBtns = {}, {}
+local function createTab(id, title)
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.new(0.47, 0, 0, 22)
+    btn.BackgroundColor3 = Colors.CardDark
+    btn.TextColor3 = Colors.SubText
+    btn.Font = Enum.Font.GothamBold
+    btn.TextSize = 11
+    btn.Text = title
+    btn.Parent = TabBar
+    addCorner(btn, 6)
+
+    local page = Instance.new("ScrollingFrame")
+    page.Size = UDim2.new(1, 0, 1, 0)
+    page.BackgroundTransparency = 1
+    page.BorderSizePixel = 0
+    page.ScrollBarThickness = 3
+    page.AutomaticCanvasSize = Enum.AutomaticSize.Y
+    page.CanvasSize = UDim2.new(0, 0, 0, 0)
+    page.Visible = false
+    page.Parent = Body
+
+    local layout = Instance.new("UIListLayout", page)
+    layout.Padding = UDim.new(0, 6)
+    layout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+
+    Pages[id] = page
+    TabBtns[id] = btn
+    return page, btn
+end
+
+local function switchTab(activeId)
+    for id, page in pairs(Pages) do
+        local isAct = (id == activeId)
+        page.Visible = isAct
+        TabBtns[id].BackgroundColor3 = isAct and Colors.Accent or Colors.CardDark
+        TabBtns[id].TextColor3 = isAct and Color3.new(1, 1, 1) or Colors.SubText
+    end
+end
+
+local PageFarm, BtnFarm = createTab("Farm", "ฟาร์มเทอร์โบ")
+local PageTune, BtnTune = createTab("Tune", "ปรับความเร็ว")
+
+BtnFarm.MouseButton1Click:Connect(function() switchTab("Farm") end)
+BtnTune.MouseButton1Click:Connect(function() switchTab("Tune") end)
+
+local NoteLabel, DataLabel
+local function updateStatus(extra)
+    local s = string.format(" โยน:%d | ฟักจริง:%d | พลังขึ้น:%d | เก็บ:%d",
+        State.SentThrows, State.RealHatches, State.BenchTicks, State.CollectCount)
+    if extra then s = " " .. extra .. " |" .. s end
+    StatusBar.Text = s
+end
+
+local function addSection(parent, txt)
+    local l = Instance.new("TextLabel")
+    l.Size = UDim2.new(1, -4, 0, 16)
+    l.BackgroundTransparency = 1
+    l.Text = txt
+    l.TextColor3 = Colors.SubText
+    l.Font = Enum.Font.GothamBold
+    l.TextSize = 10
+    l.TextXAlignment = Enum.TextXAlignment.Left
+    l.Parent = parent
+    return l
+end
+
+local function addToggle(parent, labelText, initVal, onColor, height, cb)
+    local b = Instance.new("TextButton")
+    b.Size = UDim2.new(1, -4, 0, height or 32)
+    b.BackgroundColor3 = initVal and (onColor or Colors.Green) or Colors.Card
+    b.TextColor3 = Colors.Text
+    b.Font = Enum.Font.GothamBold
+    b.TextSize = (height and height >= 36) and 12 or 11
+    b.Text = labelText .. (initVal and " : ON" or " : OFF")
+    b.Parent = parent
+    addCorner(b, 8)
+    local st = initVal
+    local function setState(nv, silent)
+        st = nv
+        b.BackgroundColor3 = st and (onColor or Colors.Green) or Colors.Card
+        b.Text = labelText .. (st and " : ON" or " : OFF")
+        if not silent and cb then cb(st) end
+    end
+    b.MouseButton1Click:Connect(function() setState(not st, false) end)
+    return b, setState
+end
+
+local function addStepper(parent, labelPrefix, initVal, step, minV, maxV, suffix, isInt, cb)
+    local row = Instance.new("Frame")
+    row.Size = UDim2.new(1, -4, 0, 30)
+    row.BackgroundColor3 = Colors.Card
+    row.Parent = parent
+    addCorner(row, 8)
+
+    local val = initVal
+    local lbl = Instance.new("TextLabel")
+    lbl.Size = UDim2.new(0.60, 0, 1, 0)
+    lbl.Position = UDim2.new(0, 10, 0, 0)
+    lbl.BackgroundTransparency = 1
+    lbl.TextColor3 = Colors.Text
+    lbl.Font = Enum.Font.GothamMedium
+    lbl.TextSize = 11
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.Parent = row
+
+    local function setV(nv)
+        val = math.clamp(math.floor(nv * 100 + 0.5) / 100, minV, maxV)
+        if isInt then
+            val = math.floor(val + 0.5)
+            lbl.Text = labelPrefix .. ": " .. tostring(val) .. (suffix or "")
+        else
+            lbl.Text = labelPrefix .. ": " .. string.format("%.2f", val) .. (suffix or "")
+        end
+        if cb then cb(val) end
+    end
+
+    local m = Instance.new("TextButton")
+    m.Size = UDim2.new(0, 30, 0, 22)
+    m.Position = UDim2.new(1, -68, 0.5, -11)
+    m.BackgroundColor3 = Colors.CardDark
+    m.Text = "-"
+    m.TextColor3 = Colors.Text
+    m.Font = Enum.Font.GothamBold
+    m.Parent = row
+    addCorner(m, 6)
+
+    local p = Instance.new("TextButton")
+    p.Size = UDim2.new(0, 30, 0, 22)
+    p.Position = UDim2.new(1, -34, 0.5, -11)
+    p.BackgroundColor3 = Colors.CardDark
+    p.Text = "+"
+    p.TextColor3 = Colors.Text
+    p.Font = Enum.Font.GothamBold
+    p.Parent = row
+    addCorner(p, 6)
+
+    m.MouseButton1Click:Connect(function() setV(val - step) end)
+    p.MouseButton1Click:Connect(function() setV(val + step) end)
+    setV(initVal)
+    return setV
+end
+
+-- ================= REMOTE BINDER + ตรวจพลัง & ฟักจริง =================
+local function scanPowerIncrease(tbl)
+    if type(tbl) ~= "table" then return end
+    local changed = {}
+    for k, v in pairs(tbl) do
+        if type(v) == "number" then
+            local lk = string.lower(tostring(k))
+            if lk:find("pow") or lk:find("str") or lk:find("bench") or lk:find("musc") or lk:find("train") or lk:find("force") then
+                local prev = PrevNumericStats[k]
+                if prev ~= nil and v > prev then
+                    State.BenchTicks = State.BenchTicks + 1
+                    table.insert(changed, tostring(k) .. "=" .. serShort(v))
+                elseif prev == nil then
+                    table.insert(changed, tostring(k) .. "=" .. serShort(v))
+                end
+                PrevNumericStats[k] = v
+            end
+        end
+    end
+    if #changed > 0 then
+        State.LastPowerText = table.concat(changed, ", ")
+        updateStatus()
+    end
+end
+
+local function watchLeaderstats()
+    task.spawn(function()
+        local ls = LocalPlayer:FindFirstChild("leaderstats") or LocalPlayer:WaitForChild("leaderstats", 10)
+        if not ls or _G.__EggSpace_RunId ~= MY_RUN_ID then return end
+        for _, valObj in ipairs(ls:GetChildren()) do
+            if valObj:IsA("NumberValue") or valObj:IsA("IntValue") then
+                local lk = string.lower(valObj.Name)
+                if lk:find("pow") or lk:find("str") or lk:find("bench") or lk:find("musc") or lk:find("train") or lk:find("force") then
+                    local lastV = valObj.Value
+                    trackConn(valObj.Changed:Connect(function(newV)
+                        if newV > lastV then
+                            State.BenchTicks = State.BenchTicks + 1
+                            State.LastPowerText = valObj.Name .. "=" .. tostring(newV)
+                            updateStatus()
+                        end
+                        lastV = newV
+                    end))
+                end
+            end
+        end
+    end)
+end
+
+local function bindRemotes()
+    RemotesFolder = ReplicatedStorage:FindFirstChild("Remotes")
+    if not RemotesFolder then
+        StatusBar.Text = " ไม่พบโฟลเดอร์ Remotes (เช็กแมพ)"
+        return false
+    end
+
+    ActRE  = RemotesFolder:FindFirstChild("Act")
+    DataRE = RemotesFolder:FindFirstChild("Data")
+    NoteRE = RemotesFolder:FindFirstChild("Note")
+
+    if NoteRE and NoteRE:IsA("RemoteEvent") then
+        trackConn(NoteRE.OnClientEvent:Connect(function(kind, payload)
+            if kind == "hatchFeed" and type(payload) == "table" then
+                if payload.u == nil or tonumber(payload.u) == LocalPlayer.UserId then
+                    State.RealHatches = State.RealHatches + 1
+                    updateStatus("ฟักแล้ว!")
+                end
+            end
+            State.LastNote = tostring(kind) .. " | " .. serShort(payload)
+            if NoteLabel then NoteLabel.Text = "Note: " .. State.LastNote end
+        end))
+    end
+
+    if DataRE and DataRE:IsA("RemoteEvent") then
+        trackConn(DataRE.OnClientEvent:Connect(function(tbl)
+            scanPowerIncrease(tbl)
+            State.LastData = (State.LastPowerText ~= "-" and ("[" .. State.LastPowerText .. "] ") or "") .. serShort(tbl)
+            if DataLabel then DataLabel.Text = "Data: " .. State.LastData end
+        end))
+    end
+
+    if ActRE then
+        updateStatus("พร้อมเทอร์โบ")
+        return true
+    else
+        StatusBar.Text = " ไม่พบ Remotes.Act"
+        return false
+    end
+end
+
+trackConn(ReplicatedStorage.ChildAdded:Connect(function(ch)
+    if ch.Name == "Remotes" then
+        task.wait(0.2)
+        bindRemotes()
+    end
+end))
+
+-- ================= ENGINE สูตรเดียวไวสุด: โยน+ฝึกในจังหวะเดียว =================
+local function turboThrowAndReBench()
+    if not ActRE then bindRemotes() end
+    if not ActRE then
+        StatusBar.Text = " ไม่พบ Remotes.Act"
+        return false
+    end
+
+    -- 1) ปลด bench แวบเดียวในคิวแพ็กเก็ตเดียวกัน เพื่อให้เซิร์ฟยอมรับการโยน (ไม่โดนบล็อกเพราะกำลังฝึก)
+    if State.PulseUnbench then
+        pcall(function() ActRE:FireServer("bench", false) end)
+    end
+
+    -- 2) ส่ง start + throw
+    if State.SendStart then
+        pcall(function() ActRE:FireServer("start", getThrowCFrame()) end)
+        if State.StartGap > 0 then
+            task.wait(State.StartGap)
+        end
+    end
+
+    local payload = {
+        frame = State.ThrowFrame,
+        t     = State.ThrowT,
+        oc    = State.ForceOC,
+        lucky = State.ForceLucky,
+    }
+    local ok = pcall(function() ActRE:FireServer("throw", payload) end)
+    if ok then
+        State.SentThrows = State.SentThrows + 1
+        updateStatus()
+    end
+
+    -- 3) ย้ำ bench=true กลับทันทีเพื่อให้ฝึกต่อเนื่องไม่เสียจังหวะ
+    if State.ReBenchDelay > 0 then
+        task.wait(State.ReBenchDelay)
+    end
+    pcall(function() ActRE:FireServer("bench", true) end)
+    return ok
+end
+
+-- ================= TAB 1: ฟาร์มเทอร์โบ (สูตรเดียวจบ) =================
+local setComboUI
+_, setComboUI = addToggle(PageFarm, "โยนไข่ + ฝึกพร้อมกัน (ไวสุด)", false, Colors.Orange, 38, function(on)
+    State.TurboCombo = on
+    if on then
+        if not ActRE then bindRemotes() end
+        if ActRE then pcall(function() ActRE:FireServer("bench", true) end) end
+        if State.WalkWhileBench then freeMovementClientOnly(true) end
+        updateStatus("เทอร์โบ ON")
+
+        task.spawn(function()
+            while State.TurboCombo and _G.__EggSpace_RunId == MY_RUN_ID do
+                turboThrowAndReBench()
+                local d = math.max(State.ThrowDelay, 0.03)
+                task.wait(d)
+            end
+        end)
+    else
+        if ActRE then pcall(function() ActRE:FireServer("bench", false) end) end
+        freeMovementClientOnly(true)
+        updateStatus("หยุดแล้ว")
+    end
+end)
+
+addToggle(PageFarm, "เดินได้ตอนฝึก (ไม่หลุดฝึก)", State.WalkWhileBench, Colors.Teal, 32, function(on)
+    State.WalkWhileBench = on
+    if on then
+        freeMovementClientOnly(true)
+        updateStatus("เดินได้ ON")
+    else
+        updateStatus("เดินได้ OFF")
+    end
+end)
+
+addToggle(PageFarm, "Auto เก็บทั้งหมด (collectAll)", false, Colors.Accent, 32, function(on)
+    State.AutoCollect = on
+    if on then
+        task.spawn(function()
+            while State.AutoCollect and _G.__EggSpace_RunId == MY_RUN_ID do
+                if not ActRE then bindRemotes() end
+                if ActRE then
+                    pcall(function() ActRE:FireServer("collectAll") end)
+                    State.CollectCount = State.CollectCount + 1
+                    updateStatus()
+                end
+                task.wait(math.max(State.CollectDelay, 0.10))
+            end
+        end)
+    end
+end)
+
+-- ปุ่มด่วน
+local QuickRow = Instance.new("Frame")
+QuickRow.Size = UDim2.new(1, -4, 0, 30)
+QuickRow.BackgroundTransparency = 1
+QuickRow.Parent = PageFarm
+
+local UnstuckBtn = Instance.new("TextButton")
+UnstuckBtn.Size = UDim2.new(0.49, 0, 1, 0)
+UnstuckBtn.BackgroundColor3 = Colors.Teal
+UnstuckBtn.TextColor3 = Color3.new(1, 1, 1)
+UnstuckBtn.Font = Enum.Font.GothamBold
+UnstuckBtn.TextSize = 10
+UnstuckBtn.Text = "ปลดล็อกเดิน (ยังฝึกอยู่)"
+UnstuckBtn.Parent = QuickRow
+addCorner(UnstuckBtn, 8)
+UnstuckBtn.MouseButton1Click:Connect(function()
+    freeMovementClientOnly(true)
+    updateStatus("ปลดล็อกเดินแล้ว")
+end)
+
+local StopAllBtn = Instance.new("TextButton")
+StopAllBtn.Size = UDim2.new(0.49, 0, 1, 0)
+StopAllBtn.Position = UDim2.new(0.51, 0, 0, 0)
+StopAllBtn.BackgroundColor3 = Colors.Red
+StopAllBtn.TextColor3 = Color3.new(1, 1, 1)
+StopAllBtn.Font = Enum.Font.GothamBold
+StopAllBtn.TextSize = 10
+StopAllBtn.Text = "หยุดทั้งหมด + ออกฝึก"
+StopAllBtn.Parent = QuickRow
+addCorner(StopAllBtn, 8)
+StopAllBtn.MouseButton1Click:Connect(function()
+    State.TurboCombo = false
+    if setComboUI then setComboUI(false, true) end
+    if ActRE then
+        pcall(function() ActRE:FireServer("bench", false) end)
+        pcall(function() ActRE:FireServer("menu", "") end)
+    end
+    freeMovementClientOnly(true)
+    updateStatus("หยุดและออกฝึกแล้ว")
+end)
+
+local LiveCard = Instance.new("Frame")
+LiveCard.Size = UDim2.new(1, -4, 0, 44)
+LiveCard.BackgroundColor3 = Colors.CardDark
+LiveCard.Parent = PageFarm
+addCorner(LiveCard, 8)
+addStroke(LiveCard, Colors.Border, 1)
+
+NoteLabel = Instance.new("TextLabel")
+NoteLabel.Size = UDim2.new(1, -12, 0, 19)
+NoteLabel.Position = UDim2.new(0, 6, 0, 4)
+NoteLabel.BackgroundTransparency = 1
+NoteLabel.TextColor3 = Colors.Gold
+NoteLabel.Font = Enum.Font.GothamBold
+NoteLabel.TextSize = 10
+NoteLabel.TextXAlignment = Enum.TextXAlignment.Left
+NoteLabel.TextTruncate = Enum.TextTruncate.AtEnd
+NoteLabel.Text = "Note: " .. State.LastNote
+NoteLabel.Parent = LiveCard
+
+DataLabel = Instance.new("TextLabel")
+DataLabel.Size = UDim2.new(1, -12, 0, 19)
+DataLabel.Position = UDim2.new(0, 6, 0, 23)
+DataLabel.BackgroundTransparency = 1
+DataLabel.TextColor3 = Colors.SubText
+DataLabel.Font = Enum.Font.Code
+DataLabel.TextSize = 10
+DataLabel.TextXAlignment = Enum.TextXAlignment.Left
+DataLabel.TextTruncate = Enum.TextTruncate.AtEnd
+DataLabel.Text = "Data: -"
+DataLabel.Parent = LiveCard
+
+-- ================= TAB 2: ปรับความเร็ว & ตัวเลือกเสริม =================
+addSection(PageTune, "ความเร็วโยน (ค่าเริ่มต้น 0.10s = ไวสุด)")
+addStepper(PageTune, "Delay รอบโยน", State.ThrowDelay, 0.05, 0.03, 5.00, "s", false, function(v)
+    State.ThrowDelay = v
+end)
+addStepper(PageTune, "เว้น start -> throw", State.StartGap, 0.05, 0.00, 1.50, "s", false, function(v)
+    State.StartGap = v
+end)
+addStepper(PageTune, "เว้นก่อนย้ำฝึกกลับ", State.ReBenchDelay, 0.05, 0.00, 1.00, "s", false, function(v)
+    State.ReBenchDelay = v
+end)
+
+addToggle(PageTune, "ปลดฝึกเสี้ยววิก่อนโยน (แก้โยนไม่ออก)", State.PulseUnbench, Colors.Orange, 32, function(on)
+    State.PulseUnbench = on
+end)
+addToggle(PageTune, "ส่ง start ก่อนโยน", State.SendStart, Colors.Green, 32, function(on)
+    State.SendStart = on
+end)
+
+addSection(PageTune, "บัฟโยน & การเดิน")
+addToggle(PageTune, "บังคับ oc = true (Overcharge)", State.ForceOC, Colors.Purple, 30, function(on)
+    State.ForceOC = on
+end)
+addToggle(PageTune, "บังคับ lucky = true (Lucky)", State.ForceLucky, Colors.Gold, 30, function(on)
+    State.ForceLucky = on
+end)
+addStepper(PageTune, "ค่า t ตอนโยน", State.ThrowT, 0.10, 0.10, 10.0, "", false, function(v)
+    State.ThrowT = v
+end)
+addStepper(PageTune, "ความเร็วเดิน (WalkSpeed)", State.WalkSpeed, 4, 16, 100, "", true, function(v)
+    State.WalkSpeed = v
+    if State.WalkWhileBench then freeMovementClientOnly(false) end
+end)
+addToggle(PageTune, "กันเกมสั่งออกฝึกเองตอนเดิน/กระโดด", State.BlockAutoUnbench, Colors.Teal, 30, function(on)
+    State.BlockAutoUnbench = on
+end)
+addToggle(PageTune, "Anti-AFK กันหลุด 20 นาที", State.AntiAFK, Colors.Green, 30, function(on)
+    State.AntiAFK = on
+end)
+
+-- ================= HOOK: กันเกมสั่ง bench=false เอง (ไม่ซ้อน Hook เก่า) =================
+local function myBlocker()
+    return State.WalkWhileBench and State.BlockAutoUnbench
+end
+
+if _G.__EggSpace_HookedV4 then
+    _G.__EggSpace_ShouldBlockUnbenchV4 = myBlocker
+elseif _G.__EggSpace_HookedV3 then
+    _G.__EggSpace_ShouldBlockUnbenchV3 = myBlocker
+elseif _G.__EggSpace_HookedV5 then
+    _G.__EggSpace_ShouldBlockUnbenchV5 = myBlocker
+else
+    _G.__EggSpace_ShouldBlockUnbenchV5 = myBlocker
+    pcall(function()
+        if hookmetamethod and getnamecallmethod and checkcaller then
+            local wrap = newcclosure or function(f) return f end
+            local oldNC
+            oldNC = hookmetamethod(game, "__namecall", wrap(function(self, ...)
+                if not checkcaller() then
+                    local m = getnamecallmethod()
+                    if m == "FireServer" and typeof(self) == "Instance" and self.Name == "Act" then
+                        local a1, a2 = ...
+                        if a1 == "bench" and a2 == false then
+                            local blocker = _G.__EggSpace_ShouldBlockUnbenchV5
+                            if blocker and blocker() then
+                                return nil
+                            end
+                        end
+                    end
+                end
+                return oldNC(self, ...)
+            end))
+            _G.__EggSpace_HookedV5 = true
+        end
+    end)
+end
+
+-- เริ่มต้นระบบ
+switchTab("Farm")
+bindRemotes()
+watchLeaderstats()
