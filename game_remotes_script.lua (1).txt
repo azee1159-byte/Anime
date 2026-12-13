@@ -1,0 +1,428 @@
+--==============================================================================
+-- Game Utility, Remote Inspector & Automation Script (Luau)
+-- Generated based on ReplicatedStorage & Workspace structure
+--==============================================================================
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Workspace = game:GetService("Workspace")
+local RunService = game:GetService("RunService")
+
+local LocalPlayer = Players.LocalPlayer
+
+-- Prevent duplicate instances if re-executed
+if getgenv and getgenv()._CustomGameScriptCleanup then
+    pcall(getgenv()._CustomGameScriptCleanup)
+end
+
+--==============================================================================
+-- 1. CONFIGURATION
+--==============================================================================
+local Config = {
+    Enabled = true,
+
+    -- Module Toggles
+    RemoteLogger = true,       -- Log incoming OnClientEvent payloads to console (F9)
+    OutgoingSpy = false,       -- Log outgoing FireServer/InvokeServer calls (if supported)
+    AutoHunt = false,          -- Auto-target entities in Workspace.HerdView
+    AutoFarmAfk = false,       -- Auto FarmUpgrade, AfkUpgrade, AfkBoost
+    AutoClaim = false,         -- Auto FreeChestClaim, OfflineEarnings, FrostWeather, EventClaim
+    AutoEggHatch = false,      -- Auto EggAction / ShopHatch
+    AutoFrostFlyer = false,    -- Auto-catch FrostFlyer if present
+
+    -- Intervals (seconds)
+    HuntInterval = 0.75,
+    FarmInterval = 5.0,
+    ClaimInterval = 10.0,
+    EggInterval = 3.0,
+
+    -- Logger Filters
+    IgnoreNoisyRemotes = {
+        ShotFx = true,
+        IdleReconnect = true,
+        AnalyticsSignal = true,
+    }
+}
+
+--==============================================================================
+-- 2. SAFE REMOTE REFERENCES
+--==============================================================================
+local RemotesFolder = ReplicatedStorage:WaitForChild("Remotes", 10)
+local FrostRemotes = ReplicatedStorage:FindFirstChild("FrostWeatherRemotes")
+
+local function GetRemote(name, folder)
+    folder = folder or RemotesFolder
+    if not folder then return nil end
+    return folder:FindFirstChild(name)
+end
+
+local function SafeFire(remote, ...)
+    if remote and remote:IsA("RemoteEvent") then
+        local ok, err = pcall(function(...)
+            remote:FireServer(...)
+        end, ...)
+        if not ok then
+            warn("[SafeFire Error]", remote.Name, err)
+        end
+        return ok
+    end
+    return false
+end
+
+local function SafeInvoke(remote, ...)
+    if remote and remote:IsA("RemoteFunction") then
+        local ok, res = pcall(function(...)
+            return remote:InvokeServer(...)
+        end, ...)
+        if not ok then
+            warn("[SafeInvoke Error]", remote.Name, res)
+            return nil
+        end
+        return res
+    end
+    return nil
+end
+
+--==============================================================================
+-- 3. ARGUMENT FORMATTER & REMOTE LOGGER (F9 CONSOLE)
+--==============================================================================
+local Connections = {}
+
+local function SerializeValue(val, depth)
+    depth = depth or 0
+    if depth > 2 then return "{...}" end
+    local t = typeof(val)
+    if t == "string" then
+        return string.format("%q", val)
+    elseif t == "Instance" then
+        return val:GetFullName()
+    elseif t == "Vector3" then
+        return string.format("Vector3.new(%.2f, %.2f, %.2f)", val.X, val.Y, val.Z)
+    elseif t == "CFrame" then
+        return string.format("CFrame.new(%.2f, %.2f, %.2f)", val.X, val.Y, val.Z)
+    elseif t == "table" then
+        local parts = {}
+        local count = 0
+        for k, v in pairs(val) do
+            count += 1
+            if count > 8 then
+                table.insert(parts, "...")
+                break
+            end
+            table.insert(parts, tostring(k) .. "=" .. SerializeValue(v, depth + 1))
+        end
+        return "{" .. table.concat(parts, ", ") .. "}"
+    end
+    return tostring(val)
+end
+
+local function FormatArgs(...)
+    local packed = table.pack(...)
+    local out = {}
+    for i = 1, packed.n do
+        table.insert(out, SerializeValue(packed[i]))
+    end
+    return table.concat(out, ", ")
+end
+
+local function AttachClientListeners(folder)
+    if not folder then return end
+    for _, obj in ipairs(folder:GetChildren()) do
+        if obj:IsA("RemoteEvent") then
+            local conn = obj.OnClientEvent:Connect(function(...)
+                if not Config.Enabled or not Config.RemoteLogger then return end
+                if Config.IgnoreNoisyRemotes[obj.Name] then return end
+                print(string.format("[ClientEvent] %s(%s)", obj.Name, FormatArgs(...)))
+            end)
+            table.insert(Connections, conn)
+        end
+    end
+end
+
+AttachClientListeners(RemotesFolder)
+AttachClientListeners(FrostRemotes)
+
+-- Optional Outgoing Namecall Hook (for environments supporting hookmetamethod)
+local OldNamecall
+if hookmetamethod and getnamecallmethod and checkcaller then
+    local ok, err = pcall(function()
+        OldNamecall = hookmetamethod(game, "__namecall", function(self, ...)
+            local method = getnamecallmethod()
+            if Config.Enabled and Config.OutgoingSpy and not checkcaller() then
+                if (method == "FireServer" or method == "InvokeServer") and typeof(self) == "Instance" then
+                    if not Config.IgnoreNoisyRemotes[self.Name] then
+                        print(string.format("[Outgoing:%s] %s(%s)", method, self.Name, FormatArgs(...)))
+                    end
+                end
+            end
+            return OldNamecall(self, ...)
+        end)
+    end)
+    if not ok then
+        warn("[OutgoingSpy] Hook unavailable:", err)
+    end
+end
+
+--==============================================================================
+-- 4. GAMEPLAY LOOP MODULES
+--==============================================================================
+
+-- A. Hunting / Herd System
+local function GetNearestHerdTarget()
+    local herdView = Workspace:FindFirstChild("HerdView")
+    if not herdView then return nil, nil end
+
+    local char = LocalPlayer.Character
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    local origin = root and root.Position or Vector3.zero
+
+    local bestTarget = nil
+    local bestPart = nil
+    local bestDist = math.huge
+
+    for _, item in ipairs(herdView:GetChildren()) do
+        local part = nil
+        if item:IsA("BasePart") then
+            part = item
+        elseif item:IsA("Model") then
+            part = item.PrimaryPart or item:FindFirstChildWhichIsA("BasePart", true)
+        end
+
+        if part then
+            local dist = (part.Position - origin).Magnitude
+            if dist < bestDist then
+                bestDist = dist
+                bestTarget = item
+                bestPart = part
+            end
+        end
+    end
+
+    return bestTarget, bestPart
+end
+
+local function RunHuntStep()
+    local target, part = GetNearestHerdTarget()
+    if not target or not part then return end
+
+    local herdList = GetRemote("HerdList")
+    local herdWatch = GetRemote("HerdWatch")
+    local scopeUse = GetRemote("ScopeUse")
+    local shotTarget = GetRemote("ShotTarget")
+    local herdShoot = GetRemote("HerdShoot")
+
+    -- Query / watch herd state if needed
+    if herdWatch then
+        SafeFire(herdWatch, target.Name)
+    end
+    if scopeUse then
+        SafeFire(scopeUse, true)
+    end
+    if shotTarget then
+        SafeFire(shotTarget, target, part.Position)
+    end
+    if herdShoot then
+        -- Passes target instance/name and hit position; adjust args after inspecting OutgoingSpy
+        SafeFire(herdShoot, target, part.Position)
+    end
+end
+
+-- B. Farm & AFK Station Upgrades
+local function RunFarmAfkStep()
+    local farmUpgrade = GetRemote("FarmUpgrade")
+    local afkUpgrade = GetRemote("AfkUpgrade")
+    local afkBoost = GetRemote("AfkBoost")
+
+    local farmsFolder = Workspace:FindFirstChild("Farms")
+    if farmUpgrade and farmsFolder then
+        for i = 1, #farmsFolder:GetChildren() do
+            SafeFire(farmUpgrade, i)
+        end
+    end
+
+    if afkUpgrade then
+        SafeFire(afkUpgrade)
+    end
+    if afkBoost then
+        SafeFire(afkBoost)
+    end
+end
+
+-- C. Rewards, Claims & Weather Events
+local function RunClaimStep()
+    SafeFire(GetRemote("FreeChestClaim"))
+    SafeFire(GetRemote("OfflineEarnings"))
+    SafeFire(GetRemote("ChristmasPass"))
+    SafeInvoke(GetRemote("EventClaim"))
+
+    if FrostRemotes then
+        SafeInvoke(GetRemote("Try", FrostRemotes))
+        SafeInvoke(GetRemote("Claim", FrostRemotes))
+    end
+end
+
+-- D. Eggs & Hatching
+local function RunEggStep()
+    local eggAction = GetRemote("EggAction")
+    local shopHatch = GetRemote("ShopHatch")
+    if eggAction then
+        SafeFire(eggAction, "Hatch")
+    end
+    if shopHatch then
+        SafeFire(shopHatch)
+    end
+end
+
+-- E. Frost Flyer Catch
+local function RunFrostFlyerStep()
+    local catchRemote = GetRemote("FrostFlyerCaught")
+    if catchRemote then
+        SafeFire(catchRemote)
+    end
+end
+
+--==============================================================================
+-- 5. BACKGROUND SCHEDULER
+--==============================================================================
+local Running = true
+
+task.spawn(function()
+    while Running do
+        if Config.Enabled and Config.AutoHunt then
+            pcall(RunHuntStep)
+        end
+        task.wait(Config.HuntInterval)
+    end
+end)
+
+task.spawn(function()
+    while Running do
+        if Config.Enabled and Config.AutoFarmAfk then
+            pcall(RunFarmAfkStep)
+        end
+        task.wait(Config.FarmInterval)
+    end
+end)
+
+task.spawn(function()
+    while Running do
+        if Config.Enabled and Config.AutoClaim then
+            pcall(RunClaimStep)
+        end
+        if Config.Enabled and Config.AutoFrostFlyer then
+            pcall(RunFrostFlyerStep)
+        end
+        task.wait(Config.ClaimInterval)
+    end
+end)
+
+task.spawn(function()
+    while Running do
+        if Config.Enabled and Config.AutoEggHatch then
+            pcall(RunEggStep)
+        end
+        task.wait(Config.EggInterval)
+    end
+end)
+
+--==============================================================================
+-- 6. COMPACT TOGGLE UI
+--==============================================================================
+local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = "GameControlPanel"
+ScreenGui.ResetOnSpawn = false
+ScreenGui.Parent = PlayerGui
+
+local MainFrame = Instance.new("Frame")
+MainFrame.Name = "MainFrame"
+MainFrame.Size = UDim2.new(0, 230, 0, 290)
+MainFrame.Position = UDim2.new(0, 20, 0.5, -145)
+MainFrame.BackgroundColor3 = Color3.fromRGB(24, 26, 32)
+MainFrame.BorderSizePixel = 0
+MainFrame.Active = true
+MainFrame.Draggable = true
+MainFrame.Parent = ScreenGui
+
+local UICorner = Instance.new("UICorner")
+UICorner.CornerRadius = UDim.new(0, 8)
+UICorner.Parent = MainFrame
+
+local Title = Instance.new("TextLabel")
+Title.Size = UDim2.new(1, -16, 0, 32)
+Title.Position = UDim2.new(0, 8, 0, 4)
+Title.BackgroundTransparency = 1
+Title.Text = "Game Script Control"
+Title.TextColor3 = Color3.fromRGB(240, 244, 255)
+Title.Font = Enum.Font.GothamBold
+Title.TextSize = 14
+Title.TextXAlignment = Enum.TextXAlignment.Left
+Title.Parent = MainFrame
+
+local ListContainer = Instance.new("Frame")
+ListContainer.Size = UDim2.new(1, -16, 1, -44)
+ListContainer.Position = UDim2.new(0, 8, 0, 38)
+ListContainer.BackgroundTransparency = 1
+ListContainer.Parent = MainFrame
+
+local UIListLayout = Instance.new("UIListLayout")
+UIListLayout.Padding = UDim.new(0, 6)
+UIListLayout.Parent = ListContainer
+
+local ToggleItems = {
+    { Key = "RemoteLogger",   Label = "Log ClientEvents (F9)" },
+    { Key = "OutgoingSpy",    Label = "Spy Outgoing Remotes" },
+    { Key = "AutoHunt",       Label = "Auto Hunt (HerdView)" },
+    { Key = "AutoFarmAfk",    Label = "Auto Farm & AFK" },
+    { Key = "AutoClaim",      Label = "Auto Claim Rewards" },
+    { Key = "AutoEggHatch",   Label = "Auto Egg Hatch" },
+    { Key = "AutoFrostFlyer", Label = "Auto Frost Flyer" },
+}
+
+for _, item in ipairs(ToggleItems) do
+    local Btn = Instance.new("TextButton")
+    Btn.Size = UDim2.new(1, 0, 0, 28)
+    Btn.Font = Enum.Font.GothamSemibold
+    Btn.TextSize = 12
+    Btn.TextColor3 = Color3.fromRGB(255, 255, 255)
+    Btn.BorderSizePixel = 0
+    Btn.Parent = ListContainer
+
+    local Corner = Instance.new("UICorner")
+    Corner.CornerRadius = UDim.new(0, 6)
+    Corner.Parent = Btn
+
+    local function Refresh()
+        local state = Config[item.Key]
+        Btn.BackgroundColor3 = state and Color3.fromRGB(46, 148, 92) or Color3.fromRGB(52, 56, 68)
+        Btn.Text = string.format("%s: %s", item.Label, state and "ON" or "OFF")
+    end
+
+    Btn.MouseButton1Click:Connect(function()
+        Config[item.Key] = not Config[item.Key]
+        Refresh()
+    end)
+
+    Refresh()
+end
+
+--==============================================================================
+-- 7. CLEANUP HANDLER
+--==============================================================================
+local function Cleanup()
+    Running = false
+    Config.Enabled = false
+    for _, conn in ipairs(Connections) do
+        pcall(function() conn:Disconnect() end)
+    end
+    table.clear(Connections)
+    if ScreenGui then
+        ScreenGui:Destroy()
+    end
+end
+
+if getgenv then
+    getgenv()._CustomGameScriptCleanup = Cleanup
+end
+
+print("[GameScript] Loaded successfully. Press F9 to view Remote logs.")
