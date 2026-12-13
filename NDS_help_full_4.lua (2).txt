@@ -1,0 +1,1305 @@
+-- NDS + กล้องออโต้ + โหมดช่วยคน + หายตัวคุมเศษได้ + จบรอบกลับหอปกติ (ไฟล์เดียว · Roblox Luau · Delta)
+-- รันอันนี้ "แทน" บรรทัด loadstring เดิม
+
+_G.__NDSCam = [==[
+;(function()
+    if _G.__NDSFreeView then pcall(_G.__NDSFreeView) end
+    if _G.__NDSCamStop then pcall(_G.__NDSCamStop) end
+
+    local BIND = "NDSCam"
+    local enabled, active = true, false
+    local yaw, pitch, dist = 0, math.rad(30), 60
+    local focus, ground = nil, nil
+    local faded, loose = {}, {}
+    local lastScan, lastFade = 0, 0
+    local drag, last, pinchFrom = nil, nil, nil
+
+    local function restoreFade()
+        for p in pairs(faded) do p.LocalTransparencyModifier = 0 end
+        faded = {}
+    end
+
+    -- จางเศษที่หลุด + ของที่บังระหว่างกล้องกับจุดที่มอง
+    local function updateFade(cam, look)
+        if os.clock() - lastScan > 1 then
+            lastScan = os.clock()
+            loose = {}
+            for _, p in ipairs(workspace:GetDescendants()) do
+                if p:IsA("BasePart") and not p.Anchored and not isPlayerPart(p) then
+                    local ok, grounded = pcall(function() return p:IsGrounded() end)
+                    if p:FindFirstChild("__NDS_Align") or not (ok and grounded) then
+                        loose[#loose + 1] = p
+                    end
+                end
+            end
+        end
+        local want, chars = {}, {}
+        for _, plr in ipairs(Players:GetPlayers()) do
+            if plr.Character then chars[#chars + 1] = plr.Character end
+        end
+        for _, p in ipairs(loose) do
+            if p.Parent then want[p] = true end
+        end
+        for _, p in ipairs(cam:GetPartsObscuringTarget({ look }, chars)) do
+            if p:IsA("BasePart") and not p:IsA("Terrain") then want[p] = true end
+        end
+        for p in pairs(faded) do
+            if not want[p] then p.LocalTransparencyModifier = 0 end
+        end
+        for p in pairs(want) do p.LocalTransparencyModifier = 0.8 end
+        faded = want
+    end
+
+    -- มองเป้าที่ล็อคอยู่ ถ้าไม่มีเป้าก็มองจุดบนพื้นล่าสุดของเรา
+    local function getFocus()
+        local target = findTargetPlayer()
+        if target then
+            local r = getCharRootPart(target.Character)
+            if r then return r.Position end
+            if focus then return focus end
+        end
+        if ground then return ground end
+        local r = getCharRootPart(LocalPlayer.Character)
+        return r and r.Position + Vector3.new(0, 15, 0)
+    end
+
+    local function render(dt)
+        local goal = getFocus()
+        if goal then
+            focus = focus and focus:Lerp(goal, math.min(dt * 12, 1)) or goal
+        end
+        if not focus then return end
+        local cam = workspace.CurrentCamera
+        local look = focus + Vector3.new(0, 3, 0)
+        cam.CameraType = Enum.CameraType.Scriptable
+        cam.CFrame = CFrame.new(look) * CFrame.fromEulerAnglesYXZ(-pitch, yaw, 0) * CFrame.new(0, 0, dist)
+        cam.Focus = CFrame.new(look)
+        if os.clock() - lastFade > 0.15 then
+            lastFade = os.clock()
+            updateFade(cam, look)
+        end
+    end
+
+    local function start()
+        active = true
+        local lv = workspace.CurrentCamera.CFrame.LookVector
+        yaw = math.atan2(-lv.X, -lv.Z)
+        focus = nil
+        RunService:BindToRenderStep(BIND, Enum.RenderPriority.Last.Value, render)
+    end
+
+    local function stop()
+        if not active then return end
+        active = false
+        RunService:UnbindFromRenderStep(BIND)
+        restoreFade()
+        drag, pinchFrom = nil, nil
+        syncCameraSubject()
+    end
+    _G.__NDSCamStop = stop
+
+    -- เปิด/ปิดเอง: ทำงานเฉพาะตอนตัวเรามุดดิน (โหมดฆ่า, ผีใต้ดิน)
+    trackConn(RunService.Heartbeat:Connect(function()
+        if _G.__NDSRemoteTroll_RunId ~= MY_RUN_ID then stop() return end
+        if not CloakActive then
+            local char = LocalPlayer.Character
+            local r = getCharRootPart(char)
+            local hum = char and char:FindFirstChildOfClass("Humanoid")
+            if r and hum and not hum.PlatformStand then ground = r.Position end
+        end
+        local want = enabled and CloakActive
+        if want and not active then start()
+        elseif active and not want then stop() end
+    end))
+
+    -- ลาก = หมุน, สองนิ้ว = ซูม (คอม: คลิกขวาลาก + ลูกกลิ้ง)
+    trackConn(UserInputService.InputBegan:Connect(function(input, processed)
+        if processed or not active then return end
+        local t = input.UserInputType
+        if t == Enum.UserInputType.MouseButton2 or (t == Enum.UserInputType.Touch
+            and input.Position.X > workspace.CurrentCamera.ViewportSize.X * 0.4) then
+            drag, last = input, input.Position
+        end
+    end))
+    trackConn(UserInputService.InputChanged:Connect(function(input, processed)
+        if not active then return end
+        if input.UserInputType == Enum.UserInputType.MouseWheel then
+            if not processed then dist = math.clamp(dist - input.Position.Z * 8, 8, 300) end
+            return
+        end
+        if not drag then return end
+        local mouse = drag.UserInputType == Enum.UserInputType.MouseButton2
+            and input.UserInputType == Enum.UserInputType.MouseMovement
+        if input ~= drag and not mouse then return end
+        local d = input.Position - last
+        last = input.Position
+        yaw = yaw - d.X * 0.006
+        pitch = math.clamp(pitch + d.Y * 0.006, math.rad(-10), math.rad(85))
+    end))
+    trackConn(UserInputService.InputEnded:Connect(function(input)
+        if input == drag or input.UserInputType == Enum.UserInputType.MouseButton2 then drag = nil end
+    end))
+    trackConn(UserInputService.TouchPinch:Connect(function(_, scale, _, state)
+        if not active then return end
+        if state == Enum.UserInputState.Begin then pinchFrom = dist end
+        drag = nil
+        if pinchFrom then dist = math.clamp(pinchFrom / scale, 8, 300) end
+        if state == Enum.UserInputState.End then pinchFrom = nil end
+    end))
+
+    local card = addSwitch(PageRemote, "📷 กล้องมองชัด (ออโต้)", "เปิดเองตอนมุดดิน · ลาก=หมุน · สองนิ้ว=ซูม",
+        true, C.Cyan, true, function(on) enabled = on end)
+    card.LayoutOrder = -1
+end)()
+]==]
+
+-- ===== 🛟 โหมดช่วยคน (ต่อแบบเดียวกับองครักษ์) =====
+_G.__NDSHelp = [==[
+;(function()
+    -- ===== ตั้งค่าตรงนี้ (ใช้ตอนเปิดปุ่มฟิค) =====
+    local FIX = {
+        dome  = { count = 8,  min = 3, max = 8 },  -- ร่ม
+        ring  = { count = 8,  min = 2, max = 6 },  -- กำแพง
+        lift  = { count = 9,  min = 4, max = 10 }, -- แท่นยก
+        heart = { count = 14, min = 1, max = 4 },  -- หัวใจ
+        halo  = { count = 6,  min = 1, max = 5 },  -- วงรอภัย
+    }
+    local fixOn = true
+
+    local SPEED, SOFT, TAU = 14, 5, math.pi * 2
+    local RISE, DOWN, HIGH = 2, 2, 25
+    local X, Y, Z = Vector3.xAxis, Vector3.yAxis, Vector3.zAxis
+    local MODES = { HAUTO = "auto", HDOME = "dome", HRING = "ring", HLIFT = "lift", HHEART = "heart" }
+    local NAMES = { dome = "ร่ม", ring = "กำแพง", lift = "แท่นยก", heart = "หัวใจ", halo = "วงรอภัย" }
+    local slots, circle = {}, {}
+    local seq, partyUntil, lastDisaster, shown, anchorFor = 0, 0, nil, nil, nil
+    local spot, gatherAt, riseAt, height, lastStep = nil, 0, nil, 0, os.clock()
+    local lastText = nil
+
+    local CELLS = {}
+    for i = -2, 2 do
+        for j = -2, 2 do
+            if not (math.abs(i) == 2 and math.abs(j) == 2) then CELLS[#CELLS + 1] = { i, j } end
+        end
+    end
+    table.sort(CELLS, function(a, b)
+        local x, y = a[1] ^ 2 + a[2] ^ 2, b[1] ^ 2 + b[2] ^ 2
+        if x ~= y then return x < y end
+        if a[1] ~= b[1] then return a[1] < b[1] end
+        return a[2] < b[2]
+    end)
+
+    if _G.__NDSHelpClean then pcall(_G.__NDSHelpClean) end
+
+    for name in pairs(MODES) do
+        Fx.art[name] = { h = 0, fn = function(i, n)
+            local a = i / n * TAU
+            return Vector3.new(math.cos(a) * 9, 10, math.sin(a) * 9)
+        end }
+    end
+
+    local function disaster()
+        for _, plr in ipairs(Players:GetPlayers()) do
+            local tag = plr.Character and plr.Character:FindFirstChild("SurvivalTag")
+            if tag and tag:IsA("StringValue") and tag.Value ~= "" then return tag.Value end
+        end
+        return nil
+    end
+
+    local function shapeFor(name)
+        if not name then return nil end
+        local s = name:lower()
+        local function has(...)
+            for _, w in ipairs({ ... }) do
+                if s:find(w, 1, true) then return true end
+            end
+            return false
+        end
+        if has("flood", "tsunami") then return "lift" end
+        if has("acid", "meteor", "volcan", "thunder", "lightning", "earthquake") then return "dome" end
+        if has("tornado", "sand", "blizzard", "virus") then return "ring" end
+        return nil
+    end
+
+    local function orient(size, longDir, midDir, thinDir)
+        local d = { { size.X, 1 }, { size.Y, 2 }, { size.Z, 3 } }
+        table.sort(d, function(a, b)
+            if a[1] ~= b[1] then return a[1] > b[1] end
+            return a[2] < b[2]
+        end)
+        local c = {}
+        c[d[1][2]], c[d[2][2]], c[d[3][2]] = longDir, midDir, thinDir
+        if c[1]:Cross(c[2]):Dot(c[3]) < 0 then c[d[2][2]] = -midDir end
+        return CFrame.fromMatrix(Vector3.zero, c[1], c[2], c[3]), d[1][1], d[2][1]
+    end
+
+    local function slot(kind, i, n, t, size)
+        if kind == "dome" then
+            local R = math.clamp(3 + n * 0.25, 4, 11)
+            local f = math.sqrt((i - 0.5) / n)
+            local a = i * 2.39996
+            local y = 10 - f * f * 3 + math.sin(t * 2 - f * 5) * 0.5
+            return Vector3.new(math.cos(a) * R * f, y, math.sin(a) * R * f),
+                CFrame.Angles(0, -a, 0) * orient(size, X, Z, Y)
+        elseif kind == "ring" then
+            local layer = math.floor((i - 1) / 12)
+            local inLayer = math.min(12, n - layer * 12)
+            local a = ((i - 1) % 12) / inLayer * TAU
+            local r = 10 + math.sin(t * 0.8 + layer) * 0.3
+            local y = layer * 3.5 + math.sin(t * 3 + a * 2) * 0.3
+            return Vector3.new(math.cos(a) * r, y, math.sin(a) * r),
+                CFrame.Angles(0, math.pi / 2 - a, 0) * orient(size, X, Y, Z)
+        elseif kind == "halo" then
+            local a = i / n * TAU
+            return Vector3.new(math.cos(a) * 9, 12 + math.sin(t * 2 + a * 3) * 0.6, math.sin(a) * 9),
+                CFrame.Angles(0, math.pi / 2 - a, 0) * orient(size, X, Y, Z)
+        end
+        local u = (i - 1) / n * TAU
+        local s = 0.4 * (1 + 0.06 * math.sin(t * 4))
+        local hx = 16 * math.sin(u) ^ 3
+        local hy = 13 * math.cos(u) - 5 * math.cos(2 * u) - 2 * math.cos(3 * u) - math.cos(4 * u)
+        return Vector3.new(hx * s, 14 + hy * s, 0), orient(size, X, Y, Z) * CFrame.identity
+    end
+
+    local function make(class, parent, props)
+        local o = Instance.new(class)
+        for k, v in pairs(props) do o[k] = v end
+        o.Parent = parent
+        return o
+    end
+
+    local function forget(p)
+        local s = slots[p]
+        if not s then return end
+        slots[p] = nil
+        for _, o in ipairs(s.made) do o:Destroy() end
+        if s.touched and p.Parent then p.CanCollide = s.collide end
+        for _, o in ipairs(s.off) do
+            if o.Parent then o.Enabled = true end
+        end
+        local align = s.data.align
+        if align and align.Parent then align.MaxVelocity = s.oldMax end
+    end
+
+    local function clear()
+        for p in pairs(slots) do forget(p) end
+        shown, anchorFor, riseAt, height = nil, nil, nil, 0
+        for _, a in ipairs(circle) do a.Adornee = nil end
+    end
+
+    _G.__NDSHelpClean = function()
+        clear()
+        for _, a in ipairs(circle) do a:Destroy() end
+    end
+
+    local function adopt(p, data)
+        seq = seq + 1
+        local s = { data = data, seq = seq, off = {}, made = {}, oldMax = data.align.MaxVelocity, collide = p.CanCollide }
+        for _, o in pairs(data) do
+            if typeof(o) == "Instance" and (o:IsA("AngularVelocity") or o:IsA("AlignOrientation")) and o.Enabled then
+                s.off[#s.off + 1] = o
+            end
+        end
+        local att = data.align.Attachment0
+        if att then
+            local size = p.Size
+            local big = math.max(size.X, size.Y, size.Z)
+            local axis = (big == size.X and X) or (big == size.Y and Y) or Z
+            local a0 = make("Attachment", p, { Name = "__NDSH", Position = axis * (big / 2) })
+            local a1 = make("Attachment", p, { Name = "__NDSH", Position = axis * (-big / 2) })
+            local trail = make("Trail", p, {
+                Attachment0 = a0, Attachment1 = a1, Lifetime = 0.35, LightEmission = 1,
+                Color = ColorSequence.new(Color3.fromRGB(120, 230, 255), Color3.fromRGB(200, 140, 255)),
+                Transparency = NumberSequence.new(0.45, 1),
+            })
+            s.rot = make("AlignOrientation", p, {
+                Mode = Enum.OrientationAlignmentMode.OneAttachment, Attachment0 = att,
+                MaxTorque = 1e9, Responsiveness = 8,
+            })
+            s.made = { s.rot, trail, a0, a1 }
+        end
+        slots[p] = s
+    end
+
+    local function area(size)
+        return size.X * size.Y * size.Z / math.min(size.X, size.Y, size.Z)
+    end
+
+    local function sides(size)
+        local d = { size.X, size.Y, size.Z }
+        table.sort(d)
+        return d[3], d[2], d[1]
+    end
+
+    local function avoid(pos, size, people)
+        local long, mid = sides(size)
+        for _, r in ipairs(people) do
+            local d = pos - r
+            local flat = Vector3.new(d.X, 0, d.Z)
+            local gap = 2.5 + long / 2
+            if math.abs(d.Y) < 3.5 + mid / 2 and flat.Magnitude < gap then
+                local dir = flat.Magnitude > 0.05 and flat.Unit or X
+                pos = Vector3.new(r.X, pos.Y, r.Z) + dir * gap
+            end
+        end
+        return pos
+    end
+
+    local function pick(list, cfg)
+        if not (fixOn and cfg) then
+            for _, p in ipairs(list) do slots[p].use = true end
+            return list
+        end
+        local n, out = 0, {}
+        for pass = 1, 2 do
+            for _, p in ipairs(list) do
+                local s = slots[p]
+                local long = sides(p.Size)
+                local fits = long >= cfg.min and long <= cfg.max
+                if pass == 1 then
+                    s.use = s.use and fits and n < cfg.count
+                    if s.use then n = n + 1 end
+                elseif not s.use and fits and n < cfg.count then
+                    s.use, n = true, n + 1
+                end
+            end
+        end
+        for _, p in ipairs(list) do
+            if slots[p].use then out[#out + 1] = p end
+        end
+        return out
+    end
+
+    local function drawCircle(root, now)
+        for k = 1, 3 do
+            circle[k] = circle[k] or make("CylinderHandleAdornment", workspace.CurrentCamera, {
+                Radius = 4.2, InnerRadius = 3.7, Height = 0.1, Angle = 80, Transparency = 0.2,
+                Color3 = Color3.fromHSV(0.48 + k * 0.08, 0.55, 1),
+            })
+            circle[k].Adornee = root or nil
+            circle[k].CFrame = CFrame.new(0, -2.8, 0)
+                * CFrame.Angles(0, k * TAU / 3, 0)
+                * CFrame.Angles(math.pi / 2, 0, 0)
+        end
+    end
+
+    trackConn(RunService.Stepped:Connect(function()
+        local kind = MY_RUN_ID == _G.__NDSRemoteTroll_RunId and MODES[State.Mode]
+        if not kind then
+            if shown then clear() end
+            return
+        end
+        local now = os.clock()
+        local name = disaster()
+        if kind == "auto" then
+            kind = shapeFor(name)
+            if kind then
+                lastDisaster = name
+            elseif lastDisaster and not name then
+                lastDisaster, partyUntil = nil, now + 8
+            end
+            kind = kind or (now < partyUntil and "heart") or "halo"
+        end
+
+        local dt = math.min(now - lastStep, 0.1)
+        lastStep = now
+        local target = findTargetPlayer()
+        local down = shown == "lift" and height > 0 and (kind ~= "lift" or target ~= anchorFor)
+        if down then kind, target = "lift", anchorFor end
+        local root = target and getCharRootPart(target.Character)
+        if kind == "lift" and not root then kind = "halo" end
+        local pos = root and root.Position or getFocusPos()
+        if not pos then return end
+
+        for p, s in pairs(slots) do
+            local d = Controlled[p]
+            if d ~= s.data or not p.Parent or not d.align or not d.owned then forget(p) end
+        end
+        local list = {}
+        for p, data in pairs(Controlled) do
+            if p.Parent and data.align and data.owned then
+                if not slots[p] then adopt(p, data) end
+                list[#list + 1] = p
+            end
+        end
+        table.sort(list, function(a, b)
+            local x, y = area(a.Size), area(b.Size)
+            if x ~= y then return x > y end
+            return slots[a].seq < slots[b].seq
+        end)
+
+        if kind ~= shown or target ~= anchorFor then
+            shown, anchorFor = kind, target
+            gatherAt, riseAt, height = now, nil, 0
+            for _, s in pairs(slots) do s.t0, s.pad, s.use, s.up, s.cmd, s.hold = nil, nil, nil, nil, nil, nil end
+            lastText = nil
+        end
+
+        local picked = pick(list, FIX[kind])
+        local text = "ช่วยคน: " .. NAMES[kind] .. (name and (" · " .. name) or "")
+        if fixOn then text = text .. " · " .. #picked .. "/" .. FIX[kind].count .. " ชิ้น" end
+        if text ~= lastText then
+            lastText = text
+            refreshStatus(text)
+        end
+
+        local used, step = {}, nil
+        if kind == "lift" then
+            if not riseAt then
+                local hum = target.Character:FindFirstChildOfClass("Humanoid")
+                local legs = (hum and hum.RigType == Enum.HumanoidRigType.R15) and hum.HipHeight or 2
+                spot = root.Position - Y * (root.Size.Y / 2 + legs + 0.2)
+                local ready, waited = 0, now - gatherAt
+                for _, p in ipairs(picked) do
+                    local s = slots[p]
+                    if s.up and s.goal and (p.Position - s.goal).Magnitude < 2.5 then ready = ready + 1 end
+                end
+                local need = fixOn and math.min(5, FIX.lift.count) or 5
+                if ready >= need and (ready == #picked or waited > 12) then riseAt = now end
+            elseif down then
+                height = math.max(height - DOWN * dt, 0)
+            else
+                height = math.min(height + RISE * math.min((now - riseAt) / 1.5, 1) * dt, HIGH)
+                local off = (root.Position - spot) * Vector3.new(1, 0, 1)
+                if off.Magnitude > 10 or root.Position.Y < spot.Y + height - 8 then
+                    shown = nil
+                end
+            end
+            for _, s in pairs(slots) do
+                if s.use and s.pad then used[s.pad] = true end
+            end
+            local mine = getCharRootPart(LocalPlayer.Character)
+            if mine and height > 2 and mine.Position.Y > spot.Y + height then
+                local best = 5
+                for _, p in ipairs(picked) do
+                    local pad = slots[p].pad
+                    local d = ((p.Position - mine.Position) * Vector3.new(1, 0, 1)).Magnitude
+                    if pad and pad <= #CELLS and d < best then best, step = d, p end
+                end
+            end
+        end
+
+        local mine = getCharRootPart(LocalPlayer.Character)
+        local people = {}
+        for _, plr in ipairs(Players:GetPlayers()) do
+            local r = getCharRootPart(plr.Character)
+            if r and not (kind == "lift" and (plr == target or r == mine)) then
+                people[#people + 1] = r.Position
+            end
+        end
+
+        local order = {}
+        for j, p in ipairs(picked) do order[p] = j end
+
+        local free = 1
+        for _, p in ipairs(list) do
+            local s = slots[p]
+            local j = order[p]
+            local goal, rot, speed = nil, nil, SPEED
+            s.cmd = s.cmd or p.Position
+            s.touched = true
+
+            if not j then
+                s.hold = s.hold or p.Position
+                s.pad, s.up, s.t0 = nil, nil, nil
+                goal = s.hold
+                p.CanCollide = false
+            else
+                s.hold = nil
+                s.t0 = s.t0 or now + (j - 1) * 0.1
+                if kind == "lift" then
+                    if not s.pad then
+                        while used[free] do free = free + 1 end
+                        s.pad, used[free] = free, true
+                    end
+                    local cell = CELLS[(s.pad - 1) % #CELLS + 1]
+                    local layer = math.floor((s.pad - 1) / #CELLS)
+                    local _, _, thick = sides(p.Size)
+                    s.goal = spot + Vector3.new(cell[1] * 3, height - thick / 2 - layer, cell[2] * 3)
+                    rot = orient(p.Size, X, Z, Y)
+                    if s.up then
+                        goal, speed = s.goal, SOFT
+                    else
+                        goal = s.goal - Y * 6
+                        if (s.cmd - goal).Magnitude < 1.5 then s.up = true end
+                    end
+                    p.CanCollide = p == step
+                else
+                    goal, rot = slot(kind, j, #picked, now, p.Size)
+                    goal = pos + goal
+                    p.CanCollide = false
+                end
+                if now < s.t0 then goal = s.cmd end
+            end
+
+            local move = goal - s.cmd
+            if move.Magnitude > speed * dt then
+                s.cmd = s.cmd + move.Unit * (speed * dt)
+            else
+                s.cmd = goal
+            end
+            s.cmd = avoid(s.cmd, p.Size, people)
+
+            s.data.align.MaxVelocity = SPEED
+            s.data.align.Position = s.cmd
+            if s.rot and rot then s.rot.CFrame = rot end
+            for _, o in ipairs(s.off) do o.Enabled = false end
+            local v = p.AssemblyLinearVelocity
+            if v.Magnitude > SPEED then p.AssemblyLinearVelocity = v.Unit * SPEED end
+            if p.AssemblyAngularVelocity.Magnitude > 2 then p.AssemblyAngularVelocity = Vector3.zero end
+        end
+        drawCircle(root, now)
+    end))
+
+    local card = addSwitch(PageRemote, "📏 ฟิคจำนวน/ขนาดเศษ", "ใช้เฉพาะโหมดช่วยคน",
+        true, C.Green, true, function(on) fixOn = on end)
+    card.LayoutOrder = -1
+end)()
+]==]
+
+-- ===== 👻 โหมดหายตัว (แก้บั๊ก SimulationRadius ให้ยังคุมเศษได้เต็ม 100%) =====
+_G.__NDSInvis = [==[
+;(function()
+    if _G.__NDSInvisClean then pcall(_G.__NDSInvisClean) end
+
+    local UNDER_DEPTH = 22  -- ซ่อนตัวจริงใต้พื้นจุดมาร์คแมพ (ตื้นพอให้อยู่ในระยะ NetworkOwnership คุมเศษได้ 100%)
+    local GHOST = 0.55      -- ร่างที่เราเห็นเองโปร่งแค่ไหน (0 = ทึบปกติ)
+
+    local enabled, busy = false, false
+    local real, copy, deadConn = nil, nil, nil
+    local safeCF, retryAt = nil, 0
+    local savedProps = {}
+    local onDied
+
+    -- ป้องกันสคริปต์หลักดึงชิ้นส่วนของตัวจริง (real) ไปทำเป็นเศษ
+    local origIsPlayerPart = isPlayerPart
+    if typeof(origIsPlayerPart) == "function" then
+        isPlayerPart = function(p)
+            if real and p and p:IsDescendantOf(real) then
+                return true
+            end
+            return origIsPlayerPart(p)
+        end
+    end
+
+    local function getVoidHeight()
+        local void = -500
+        pcall(function() void = workspace.FallenPartsDestroyHeight end)
+        return void
+    end
+
+    local rayParams = RaycastParams.new()
+    rayParams.FilterType = Enum.RaycastFilterType.Exclude
+    rayParams.IgnoreWater = false
+
+    local function getMapAnchor(fallbackPos)
+        if State and State.HasMap then
+            return Vector3.new(State.MapX, State.MapY, State.MapZ)
+        end
+        return fallbackPos or Vector3.zero
+    end
+
+    local function getHidePosition(anchorPos)
+        local exclude = {}
+        for _, plr in ipairs(Players:GetPlayers()) do
+            if plr.Character then exclude[#exclude + 1] = plr.Character end
+        end
+        if real then exclude[#exclude + 1] = real end
+        if copy then exclude[#exclude + 1] = copy end
+
+        local surfaceY = anchorPos.Y
+        local origin = Vector3.new(anchorPos.X, anchorPos.Y + 3, anchorPos.Z)
+        for _ = 1, 25 do
+            rayParams.FilterDescendantsInstances = exclude
+            local hit = workspace:Raycast(origin, Vector3.new(0, -300, 0), rayParams)
+            if not hit then break end
+            local inst = hit.Instance
+            exclude[#exclude + 1] = inst
+            if inst == workspace.Terrain then
+                surfaceY = math.min(surfaceY, hit.Position.Y)
+                break
+            end
+            if inst.Anchored then
+                surfaceY = math.min(surfaceY, hit.Position.Y)
+                if inst.Size.Y >= 8 then break end
+            end
+        end
+
+        local depth = math.max((State and State.UnderOffset) or UNDER_DEPTH, UNDER_DEPTH)
+        local minSafeY = getVoidHeight() + 20
+        local hideY = math.max(surfaceY - depth, minSafeY)
+        return Vector3.new(anchorPos.X, hideY, anchorPos.Z)
+    end
+
+    local function restartAnimate(char)
+        local an = char and char:FindFirstChild("Animate")
+        if an then
+            pcall(function()
+                an.Disabled = true
+                an.Disabled = false
+            end)
+        end
+    end
+
+    local function ghostify(char)
+        if GHOST <= 0 then return end
+        for _, d in ipairs(char:GetDescendants()) do
+            if d:IsA("BasePart") then
+                if d.Name ~= "HumanoidRootPart" then d.Transparency = math.max(d.Transparency, GHOST) end
+            elseif d:IsA("Decal") then
+                d.Transparency = math.max(d.Transparency, GHOST)
+            end
+        end
+    end
+
+    local function concealReal(char, hide)
+        if not char then return end
+        local hum = char:FindFirstChildOfClass("Humanoid")
+        if hum then
+            hum.PlatformStand = hide
+        end
+        for _, d in ipairs(char:GetDescendants()) do
+            if d:IsA("BasePart") then
+                if hide then
+                    if not savedProps[d] then
+                        savedProps[d] = {
+                            collide = d.CanCollide,
+                            touch = d.CanTouch,
+                            query = d.CanQuery,
+                            massless = d.Massless,
+                        }
+                    end
+                    d.CanCollide = false
+                    d.CanTouch = false
+                    d.CanQuery = false
+                    d.Massless = true
+                    d.LocalTransparencyModifier = 1
+                else
+                    local old = savedProps[d]
+                    if old then
+                        d.CanCollide = old.collide
+                        d.CanTouch = old.touch
+                        d.CanQuery = old.query
+                        d.Massless = old.massless
+                        savedProps[d] = nil
+                    end
+                    d.LocalTransparencyModifier = 0
+                end
+            elseif d:IsA("Decal") then
+                d.LocalTransparencyModifier = hide and 1 or 0
+            end
+        end
+    end
+
+    local function boostSimRadius()
+        if typeof(sethiddenproperty) == "function" then
+            pcall(sethiddenproperty, LocalPlayer, "MaxSimulationRadius", 1000)
+            pcall(sethiddenproperty, LocalPlayer, "SimulationRadius", 1000)
+        end
+    end
+
+    local function mirrorTag()
+        local a, b = real:FindFirstChild("SurvivalTag"), copy:FindFirstChild("SurvivalTag")
+        if not a then
+            if b then b:Destroy() end
+        elseif not b then
+            a:Clone().Parent = copy
+        elseif a:IsA("StringValue") and b:IsA("StringValue") and a.Value ~= b.Value then
+            b.Value = a.Value
+        end
+    end
+
+    local function putBack(where, kill)
+        local rl, cp = real, copy
+        real, copy = nil, nil
+        if deadConn then
+            deadConn:Disconnect()
+            deadConn = nil
+        end
+        local cur = LocalPlayer.Character
+        if rl and rl.Parent then
+            concealReal(rl, false)
+            local rr = getCharRootPart(rl)
+            if rr then
+                rr.AssemblyLinearVelocity = Vector3.zero
+                rr.AssemblyAngularVelocity = Vector3.zero
+                rr.CFrame = where
+            end
+            if cur == cp or cur == nil then
+                LocalPlayer.Character = rl
+                restartAnimate(rl)
+            end
+            local h = rl:FindFirstChildOfClass("Humanoid")
+            if kill and h then h.Health = 0 end
+        end
+        table.clear(savedProps)
+        if cp then cp:Destroy() end
+        pcall(syncCameraSubject)
+    end
+
+    local function show()
+        if not copy then return end
+        local cr = getCharRootPart(copy)
+        putBack(cr and cr.CFrame or safeCF or CFrame.new(0, 60, 0), false)
+    end
+
+    onDied = function()
+        if busy then return end
+        busy = true
+        local hidePos = safeCF and getHidePosition(safeCF.Position) or Vector3.new(0, getVoidHeight() + 50, 0)
+        pcall(putBack, CFrame.new(hidePos), true)
+        busy = false
+        retryAt = os.clock() + 0.5
+    end
+
+    local function hide()
+        local char = LocalPlayer.Character
+        local root = getCharRootPart(char)
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+        if not (root and hum and hum.Health > 0 and char.Parent == workspace) then
+            retryAt = os.clock() + 0.3
+            return
+        end
+        char.Archivable = true
+        local clone = char:Clone()
+        if not clone then
+            retryAt = os.clock() + 3
+            return
+        end
+
+        local cf = root.CFrame
+        local hidePos = getHidePosition(getMapAnchor(cf.Position))
+        local cam = workspace.CurrentCamera
+        local camType = cam.CameraType
+        cam.CameraType = Enum.CameraType.Scriptable
+
+        concealReal(char, true)
+        root.AssemblyLinearVelocity = Vector3.zero
+        root.AssemblyAngularVelocity = Vector3.zero
+        root.CFrame = CFrame.new(hidePos)
+        task.wait(0.2)
+
+        local swapped = false
+        local ok, err = pcall(function()
+            if not (enabled and LocalPlayer.Character == char and char.Parent == workspace) then
+                error("cancel", 0)
+            end
+            clone.Parent = workspace
+            local cr = getCharRootPart(clone)
+            if cr then cr.CFrame = cf end
+            ghostify(clone)
+            LocalPlayer.Character = clone
+            swapped = true
+            real, copy, safeCF = char, clone, cf
+            restartAnimate(clone)
+            local ch = clone:FindFirstChildOfClass("Humanoid")
+            if ch then
+                cam.CameraSubject = ch
+                deadConn = ch.Died:Connect(onDied)
+            end
+            boostSimRadius()
+        end)
+        cam.CameraType = camType
+
+        if not ok then
+            pcall(function()
+                if swapped then
+                    real, copy = nil, nil
+                    if deadConn then
+                        deadConn:Disconnect()
+                        deadConn = nil
+                    end
+                end
+                concealReal(char, false)
+                local r = getCharRootPart(char)
+                if r and char.Parent == workspace then
+                    r.AssemblyLinearVelocity = Vector3.zero
+                    r.CFrame = cf
+                end
+                local cur = LocalPlayer.Character
+                if cur == clone or cur == nil then LocalPlayer.Character = char end
+                restartAnimate(char)
+            end)
+            clone:Destroy()
+            retryAt = os.clock() + (err == "cancel" and 0.5 or 3)
+            if err ~= "cancel" then warn("[NDS หายตัว] " .. tostring(err)) end
+        end
+    end
+
+    _G.__NDSInvisClean = function()
+        enabled = false
+        if copy and not busy then
+            busy = true
+            pcall(show)
+            busy = false
+        end
+    end
+
+    trackConn(RunService.Heartbeat:Connect(function()
+        local want = enabled and _G.__NDSRemoteTroll_RunId == MY_RUN_ID
+        if copy then
+            if busy then return end
+            if LocalPlayer.Character ~= copy or not (real and real.Parent == workspace) then
+                if deadConn then
+                    deadConn:Disconnect()
+                    deadConn = nil
+                end
+                local c = copy
+                local rl = real
+                real, copy = nil, nil
+                if rl then concealReal(rl, false) end
+                c:Destroy()
+                return
+            end
+            if not want then
+                busy = true
+                pcall(show)
+                busy = false
+                return
+            end
+
+            boostSimRadius()
+
+            local cr = getCharRootPart(copy)
+            local rr = getCharRootPart(real)
+            local voidLimit = getVoidHeight() + 35
+
+            if cr then
+                if cr.Position.Y > voidLimit then
+                    if not CloakActive then
+                        safeCF = cr.CFrame
+                    end
+                elseif safeCF then
+                    cr.AssemblyLinearVelocity = Vector3.zero
+                    cr.CFrame = safeCF
+                end
+            end
+
+            if rr then
+                local fallbackPos = (cr and cr.Position) or (safeCF and safeCF.Position) or Vector3.zero
+                local anchorPos = getMapAnchor(fallbackPos)
+                local hidePos = getHidePosition(anchorPos)
+                rr.AssemblyLinearVelocity = Vector3.zero
+                rr.AssemblyAngularVelocity = Vector3.zero
+                rr.CFrame = CFrame.new(hidePos)
+
+                local rHum = real:FindFirstChildOfClass("Humanoid")
+                if rHum then rHum.PlatformStand = true end
+            end
+
+            if Controlled then
+                for _, part in ipairs(real:GetDescendants()) do
+                    if part:IsA("BasePart") then
+                        if Controlled[part] then
+                            Controlled[part] = nil
+                        end
+                        local al = part:FindFirstChild("__NDS_Align")
+                        if al then al:Destroy() end
+                    end
+                end
+            end
+
+            pcall(mirrorTag)
+        elseif want and not busy and os.clock() >= retryAt then
+            busy = true
+            local ok, err = pcall(hide)
+            busy = false
+            if not ok then
+                retryAt = os.clock() + 3
+                warn("[NDS หายตัว] " .. tostring(err))
+            end
+        end
+    end))
+
+    local card = addSwitch(PageRemote, "👻 หายตัว (คนอื่นมองไม่เห็น)",
+        "ซ่อนตัวจริงใต้ดินตรงจุดมาร์คแมพ · คนอื่นไม่เห็นแต่ยังคุมเศษได้", 
+        false, C.Violet, true, function(on) enabled = on end)
+    card.LayoutOrder = -1
+end)()
+]==]
+
+-- ===== 🗼 ระบบจบรอบกลับหอปกติ (แทนที่ระบบมุดรอใต้ดินเดิม) =====
+local CUSTOM_WAIT_BLOCK = [==[
+-- ===== 🔁 จบรอบ (ทุกคนกลับหอ) -> กลับหอปกติ (หรือเลือกมุดรอได้ถ้าต้องการ) =====
+;(function()
+    local waiting, lobbyMode, held, badSince, lastTick, inCount = false, false, nil, nil, 0, 0
+    local tagAt, tagSig = 0, ""
+    UiReady = true
+
+    -- หาพิกัดหอ (ใช้จุดที่มาร์คไว้ก่อน ถ้ายังไม่มาร์คจะค้นหา Tower/SpawnLocation บนหอให้อัตโนมัติ)
+    local function getTowerVec()
+        if State.HasTower then
+            return Vector3.new(State.TowerX, State.TowerY, State.TowerZ)
+        end
+        local bestPos, bestY = nil, -math.huge
+        for _, d in ipairs(workspace:GetDescendants()) do
+            if d:IsA("SpawnLocation") and d.Position.Y > bestY then
+                bestY = d.Position.Y
+                bestPos = d.Position
+            end
+        end
+        return bestPos or Vector3.new(0, 165, 0)
+    end
+
+    local function getMapVec()
+        if State.HasMap then
+            return Vector3.new(State.MapX, State.MapY, State.MapZ)
+        end
+        local island = workspace:FindFirstChild("Island")
+        if island then
+            local p = island:IsA("BasePart") and island or island:FindFirstChildWhichIsA("BasePart", true)
+            if p then return Vector3.new(p.Position.X, p.Position.Y + 10, p.Position.Z) end
+        end
+        return Vector3.new(0, 45, 0)
+    end
+
+    local function flat(a, b) return Vector3.new(a.X - b.X, 0, a.Z - b.Z).Magnitude end
+
+    local inMap
+
+    local groundCache, groundAt = nil, 0
+    local function groundY()
+        if groundCache and os.clock() - groundAt < 3 then return groundCache end
+        local m = getMapVec()
+        local exclude = {}
+        for _, plr in ipairs(Players:GetPlayers()) do
+            if plr.Character then exclude[#exclude + 1] = plr.Character end
+        end
+        local params = RaycastParams.new()
+        params.FilterType = Enum.RaycastFilterType.Exclude
+        params.IgnoreWater = true
+        local y, origin = m.Y, m + Vector3.new(0, 3, 0)
+        for _ = 1, 40 do
+            params.FilterDescendantsInstances = exclude
+            local res = workspace:Raycast(origin, Vector3.new(0, -300, 0), params)
+            if not res then break end
+            local hit = res.Instance
+            exclude[#exclude + 1] = hit
+            if hit == workspace.Terrain then y = math.min(y, res.Position.Y) break end
+            if hit.Anchored then
+                y = math.min(y, res.Position.Y)
+                if hit.Size.Y >= 8 then break end
+            end
+        end
+        groundCache, groundAt = y, os.clock()
+        return y
+    end
+
+    inMap = function(plr)
+        local char = plr and plr.Character
+        local root = getCharRootPart(char)
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+        if not root or not hum or hum.Health <= 0 then return false end
+        local p = root.Position
+        local tVec = getTowerVec()
+        -- ถ้าสูงใกล้เคียงหอและอยู่ใกล้จุดหอ ถือว่าอยู่บนหอ (ไม่ได้อยู่ในแมพ)
+        if math.abs(p.Y - tVec.Y) < 45 and flat(p, tVec) < 75 then
+            return false
+        end
+        return p.Y > groundY() - 8 and flat(p, getMapVec()) < flat(p, tVec)
+    end
+
+    Fx.where = function(plr)
+        local char = plr.Character
+        local root = getCharRootPart(char)
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+        if not root or not hum or hum.Health <= 0 then return "[💀] " end
+        local p = root.Position
+        local tVec = getTowerVec()
+        if (math.abs(p.Y - tVec.Y) < 45 and flat(p, tVec) < 75) or flat(p, getMapVec()) >= flat(p, tVec) then
+            return "[🗼หอ] "
+        end
+        if p.Y <= groundY() - 8 then return "[⬇️ใต้ดิน] " end
+        return "[🏝️แมพ] "
+    end
+
+    local function waitPoint()
+        local m, void = getMapVec(), -500
+        pcall(function() void = workspace.FallenPartsDestroyHeight end)
+        return Vector3.new(m.X, math.max(groundY() - math.max(State.UnderOffset, 12), void + 14), m.Z)
+    end
+
+    local function surface() return getMapVec() + Vector3.new(0, 4, 0) end
+    local function towerSurface() return getTowerVec() + Vector3.new(0, 4, 0) end
+
+    local function pin()
+        if not waiting or not State.WaitEnd then return end
+        CloakRoamPos, CloakLastPick, ActiveHidePos = getMapVec(), os.clock(), held.point
+        enforceUndergroundLock(held.point)
+    end
+
+    -- โหมดเก่า: มุดรอใต้ดิน (ปิดเป็นค่าเริ่มต้นแล้ว)
+    local function enterWait()
+        if waiting then return end
+        held = held or { target = State.SelectedPlayer, mode = State.Mode,
+            hard = State.HardClaim, cloak = State.PermanentVoidCloak, cloaked = CloakActive,
+            point = waitPoint() }
+        held.point = waitPoint()
+        waiting, lobbyMode = true, false
+        _G.__NDSWaitHold = { HardClaim = held.hard, PermanentVoidCloak = held.cloak }
+        State.SelectedPlayer = nil
+        State.HardClaim, State.PermanentVoidCloak = false, false
+        LastTargetPos, LastTargetVel = nil, Vector3.zero
+        if State.Mode ~= "NONE" then setMode("NONE") end
+        CloakSavedCF = CFrame.new(surface())
+        CloakSavedCamCF = nil
+        CloakActive = true
+        local char = LocalPlayer.Character
+        setHumanoidUndergroundStates(char and char:FindFirstChildOfClass("Humanoid"), true)
+        syncCameraSubject()
+        pin()
+        refreshStatus("จบรอบ · รอใต้ดิน")
+    end
+
+    -- โหมดใหม่ (ค่าเริ่มต้น): จบรอบกลับหอปกติ พักโหมดเศษชั่วคราว ไม่มุดดิน
+    local function enterTowerLobby()
+        if lobbyMode then return end
+        held = held or { target = State.SelectedPlayer, mode = State.Mode,
+            hard = State.HardClaim, cloak = State.PermanentVoidCloak, cloaked = CloakActive,
+            point = waitPoint() }
+        lobbyMode, waiting = true, false
+        _G.__NDSWaitHold = { HardClaim = held.hard, PermanentVoidCloak = held.cloak }
+        State.SelectedPlayer = nil
+        State.HardClaim, State.PermanentVoidCloak = false, false
+        LastTargetPos, LastTargetVel = nil, Vector3.zero
+        if State.Mode ~= "NONE" then setMode("NONE") end
+
+        -- ถ้าตอนเล่นมุดดินอยู่ (CloakActive) ให้ดึงตัวขึ้นมาบนหอปกติ
+        local tSurf = towerSurface()
+        CloakSavedCF = CFrame.new(tSurf)
+        CloakSavedCamCF = nil
+        CloakRoamPos = nil
+        if CloakActive or held.cloaked or held.cloak or held.hard then
+            setPermanentVoidCloak(false)
+        end
+        local root = getCharRootPart(LocalPlayer.Character)
+        if root and root.Position.Y < tSurf.Y - 25 then
+            root.AssemblyLinearVelocity = Vector3.zero
+            root.CFrame = CFrame.new(tSurf)
+        end
+        syncCameraSubject()
+        rebuildPlayerList()
+        refreshStatus("จบรอบ · กลับหอปกติ")
+    end
+
+    local function restoreSettings()
+        _G.__NDSWaitHold = nil
+        if not held then return true end
+        State.HardClaim, State.PermanentVoidCloak = held.hard, held.cloak
+        CloakRoamPos = nil
+        local had = held.target
+        if had and Players:FindFirstChild(had) then State.SelectedPlayer = had end
+        local modeToRestore = held.mode
+        local wasCloaked = held.cloaked or held.cloak or held.hard
+        held = nil
+        return (had == nil or State.SelectedPlayer ~= nil), modeToRestore, wasCloaked
+    end
+
+    local function exitWait(toTower)
+        if not waiting and not lobbyMode then return end
+        local wasWaiting = waiting
+        waiting, lobbyMode = false, false
+        if wasWaiting then
+            CloakSavedCF = CFrame.new(toTower and towerSurface() or surface())
+            setPermanentVoidCloak(false)
+        end
+        local targetOk, modeToRestore, wasCloaked = restoreSettings()
+        if not toTower and wasCloaked then setPermanentVoidCloak(true) end
+        if modeToRestore and modeToRestore ~= "NONE" and State.Mode == "NONE" then
+            if targetOk or modeToRestore == "HAUTO" or modeToRestore == "GUARD" then
+                setMode(modeToRestore)
+            end
+        end
+        rebuildPlayerList()
+        syncCameraSubject()
+    end
+
+    local function handOver()
+        if not waiting and not lobbyMode then return end
+        waiting, lobbyMode = false, false
+        local _, _, wasCloaked = restoreSettings()
+        if not (State.Mode == "KILL" or wasCloaked) then
+            setPermanentVoidCloak(false)
+        end
+    end
+
+    local function pickInMap(skip)
+        local list = {}
+        for _, plr in ipairs(Players:GetPlayers()) do
+            if plr ~= LocalPlayer and plr.Name ~= skip and inMap(plr) then list[#list + 1] = plr end
+        end
+        if #list > 0 then return list[math.random(1, #list)] end
+    end
+
+    addSection(PageTune, "🗼 จบรอบกลับหอปกติ / รอระหว่างรอบ", C.Cyan)
+    local info = Instance.new("TextLabel")
+    info.Size = UDim2.new(1, -2, 0, 30)
+    info.BackgroundColor3 = C.Surface
+    info.TextColor3 = C.Cyan
+    info.Font = Enum.Font.GothamBold
+    info.TextSize = 10
+    info.TextWrapped = true
+    info.Parent = PageTune
+
+    local row = Instance.new("Frame")
+    row.Size = UDim2.new(1, -2, 0, 34)
+    row.BackgroundTransparency = 1
+    row.Parent = PageTune
+
+    local function markButton(k, label, x, col)
+        local b = makeGridBtn(row, "📍 มาร์ค" .. label .. (State["Has" .. k] and " ✅" or ""), x, 0, 0.5, col)
+        b.MouseButton1Click:Connect(function()
+            local hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+            if not hrp or waiting or CloakActive then refreshStatus("ปิดมุดดินก่อนมาร์ค") return end
+            local p = hrp.Position
+            State[k .. "X"], State[k .. "Y"], State[k .. "Z"] = p.X, p.Y, p.Z
+            State["Has" .. k] = true
+            b.Text = "📍 มาร์ค" .. label .. " ✅"
+            saveConfig()
+        end)
+    end
+    markButton("Tower", "หอ", 0, C.Amber)
+    markButton("Map", "แมพ", 0.5, C.Green)
+
+    addSwitch(PageTune, "🗼 จบรอบ: กลับหอปกติ (พักเศษตอนอยู่หอ)", "จบรอบไม่มุดดิน · กลับขึ้นหอและเริ่มใหม่รอบหน้า", State.ReturnTower, C.Green, false, function(on)
+        State.ReturnTower = on
+        if on then State.WaitEnd = false end
+    end)
+    addSwitch(PageTune, "⬇️ จบรอบ: มุดรอใต้ดิน (ปิดไว้ถ้าใช้หายตัว)", "เปิดเฉพาะตอนอยากมุดดินรอใต้จุดมาร์ค", State.WaitEnd, C.Violet, false, function(on)
+        State.WaitEnd = on
+        if on then State.ReturnTower = false end
+    end)
+    addSwitch(PageTune, "เป้าตาย สุ่มคนใหม่ในแมพ", "สุ่มคนในแมพต่อทันทีระหว่างรอบ", State.AutoMapTarget, C.Cyan, false, function(on)
+        State.AutoMapTarget = on
+    end)
+
+    trackConn(RunService.Stepped:Connect(function()
+        if MY_RUN_ID ~= _G.__NDSRemoteTroll_RunId then return end
+        if os.clock() - tagAt > 1 then
+            tagAt = os.clock()
+            local sig = {}
+            for _, plr in ipairs(Players:GetPlayers()) do sig[#sig + 1] = plr.Name .. Fx.where(plr) end
+            sig = table.concat(sig, ",")
+            if sig ~= tagSig then tagSig = sig; rebuildPlayerList() end
+        end
+
+        if State.BodyTroll ~= "NONE" then
+            handOver()
+            badSince = nil
+            info.Text = "พัก: โหมดแกล้งคนเปิดอยู่"
+            return
+        end
+        if (waiting or lobbyMode) and State.Mode ~= "NONE" then handOver() end
+
+        local now = os.clock()
+        if now - lastTick > 0.25 then
+            lastTick = now
+            inCount = 0
+            for _, plr in ipairs(Players:GetPlayers()) do
+                if plr ~= LocalPlayer and inMap(plr) then inCount = inCount + 1 end
+            end
+            if (waiting or lobbyMode) and State.SelectedPlayer then
+                if held then held.target = State.SelectedPlayer end
+                State.SelectedPlayer = nil
+            end
+            local name = State.SelectedPlayer
+            if (waiting or lobbyMode) and held then name = held.target end
+            local away = name ~= nil and not inMap(Players:FindFirstChild(name))
+
+            if inCount == 0 or away then
+                badSince = badSince or now
+                if now - badSince > 1.2 then
+                    local nxt = nil
+                    if away and inCount > 0 and State.AutoMapTarget then
+                        nxt = pickInMap(name)
+                    end
+                    if nxt then
+                        if waiting or lobbyMode then
+                            if held then held.target = nxt.Name end
+                            exitWait(false)
+                        else
+                            State.SelectedPlayer = nxt.Name
+                            rebuildPlayerList()
+                            syncCameraSubject()
+                        end
+                        bindTargetRespawn(nxt)
+                        LastTargetPos, LastTargetVel = nil, Vector3.zero
+                        Fx.blacklist = {}
+                        badSince = nil
+                        refreshStatus("สุ่มเป้าในแมพ: " .. nxt.Name)
+                    elseif State.WaitEnd then
+                        enterWait()
+                    elseif State.ReturnTower then
+                        enterTowerLobby()
+                    end
+                end
+            else
+                badSince = nil
+                exitWait(false)
+            end
+
+            local stateTxt = waiting and "รอใต้ดิน"
+                or (lobbyMode and "อยู่หอ (พักเศษ)")
+                or (State.ReturnTower and "กำลังเล่น (จบรอบกลับหอ)" or "ปิดอยู่")
+            info.Text = string.format("คนในแมพ %d | %s | หอY %d", inCount, stateTxt, math.floor(getTowerVec().Y))
+        end
+
+        if waiting then
+            if State.WaitEnd then
+                PeakMoving = 0
+                pin()
+            else
+                exitWait(true)
+            end
+        elseif lobbyMode and not State.ReturnTower then
+            exitWait(true)
+        end
+    end))
+
+    trackConn(RunService.Heartbeat:Connect(function()
+        if MY_RUN_ID == _G.__NDSRemoteTroll_RunId then pin() end
+    end))
+    trackConn(RunService.RenderStepped:Connect(function()
+        if MY_RUN_ID == _G.__NDSRemoteTroll_RunId then pin() end
+    end))
+
+    task.delay(2, function()
+        if MY_RUN_ID ~= _G.__NDSRemoteTroll_RunId or waiting or lobbyMode then return end
+        if State.PermanentVoidCloak or State.HardClaim then setPermanentVoidCloak(true) end
+    end)
+end)()
+]==]
+
+local patch = game:HttpGet("https://raw.githubusercontent.com/aonzee1233-cloud/Script-Hub/refs/heads/main/NDS_v45_patch.lua")
+local at = patch:find("if writefile then pcall(writefile, OUT, src) end", 1, true)
+assert(at, "สคิปหลักถูกแก้ไปแล้ว หาจุดต่อไม่เจอ")
+
+local customBlockEscaped = string.format("%q", CUSTOM_WAIT_BLOCK)
+
+local add = [==[
+swap("WaitEnd = true, AutoMapTarget = false, HasTower = false, HasMap = false,",
+     "WaitEnd = false, ReturnTower = true, AutoMapTarget = false, HasTower = false, HasMap = false,")
+swap('"WaitEnd", "AutoMapTarget",', '"WaitEnd", "ReturnTower", "AutoMapTarget",')
+swap("grid.Size = UDim2.new(1, -2, 0, 380)", "grid.Size = UDim2.new(1, -2, 0, 456)")
+swap('{ "GUARD",', [[{ "HAUTO",  "✨ ช่วยคนออโต้", 0.5, 342, C.Green,  C.Bg },
+    { "HDOME",  "☂️ ร่มกันของตก", 0,   380, C.Cyan,   C.Bg },
+    { "HRING",  "🧱 กำแพง",      0.5, 380, C.Violet, WHITE },
+    { "HLIFT",  "⬆️ แท่นยกหนีน้ำ", 0,   418, C.Amber,  C.Bg },
+    { "HHEART", "💖 หัวใจฉลอง",   0.5, 418, C.Pink,   WHITE },
+    { "GUARD",]])
+
+-- แทนที่บล็อก WAIT เดิมใน src ด้วยระบบกลับหอปกติ
+do
+    local wStart = src:find("-- ===== 🔁 จบรอบ", 1, true)
+    if wStart then
+        src = src:sub(1, wStart - 1) .. ]==] .. customBlockEscaped .. [==[
+    else
+        src = src .. "\n" .. ]==] .. customBlockEscaped .. [==[
+    end
+end
+
+src = src .. "\n" .. _G.__NDSCam .. "\n" .. _G.__NDSHelp .. "\n" .. _G.__NDSInvis
+]==]
+
+patch = patch:sub(1, at - 1) .. add .. patch:sub(at)
+assert(loadstring(patch))()
